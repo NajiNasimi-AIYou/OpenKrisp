@@ -53,6 +53,9 @@ describe("desktop IPC client", () => {
     await api.stopRoute("desktop-monitor");
     await api.updateRouteSettings("desktop-monitor", denoise);
     await api.setRouteBypass("desktop-monitor", true);
+    await api.startMicTest({ inputId: "fake:input", outputId: "fake:output", denoise });
+    await api.getMicTestStatus();
+    await api.controlMicTest("play");
     await api.getEngineSnapshot();
     await api.getSettings();
     await api.saveSettings(request);
@@ -64,6 +67,9 @@ describe("desktop IPC client", () => {
       ["stop_route", { routeId: "desktop-monitor" }],
       ["update_route_settings", { request: { routeId: "desktop-monitor", denoise } }],
       ["set_route_bypass", { request: { routeId: "desktop-monitor", bypassed: true } }],
+      ["start_mic_test", { inputId: "fake:input", outputId: "fake:output", denoise }],
+      ["get_mic_test_status"],
+      ["control_mic_test", { action: "play" }],
       ["get_engine_snapshot"],
       ["get_settings"],
       ["save_settings", { request }],

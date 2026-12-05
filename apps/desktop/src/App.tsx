@@ -9,6 +9,7 @@ import { SupportDetails } from "./SupportDetails";
 import { automaticDraft } from "./preferences";
 import { AudioIcon, AudioLevel, audioStatus } from "./AudioControls";
 import { MicrophoneFlow } from "./MicrophoneFlow";
+import { MicrophoneTest } from "./MicrophoneTest";
 import { useSettings } from "./useSettings";
 import { useUpdates } from "./useUpdates";
 import { UpdateNotice } from "./UpdateNotice";
@@ -64,6 +65,10 @@ function DesktopApp() {
 
   const inputs = snapshot?.inventory.devices.filter((device) => device.supportsInput && !isPipeWireDefaultAlias(device.id) &&
     (selection.destinationKind === "virtual_microphone" ? device.kind === "physical" : device.kind !== "virtual")) ?? [];
+  const physicalOutputs = snapshot?.inventory.devices.filter((device) => device.supportsOutput && device.kind === "physical" && !isPipeWireDefaultAlias(device.id)) ?? [];
+  const testOutputId = incomingDraft.outputId || (selection.destinationKind === "physical_output" ? selection.outputId : "");
+  const testInputAvailable = snapshot?.inventory.devices.some((device) => device.id === selection.inputId && device.supportsInput &&
+    device.kind === "physical" && !isPipeWireDefaultAlias(device.id)) ?? false;
   const endpoint = snapshot?.routing.endpoints.find((endpoint) => endpoint.id === selection.outputId);
   const selectionError = snapshot ? (routeSelectionError(snapshot, selection, t) ?? draftSettingsError(selection, t)) : null;
   const rawFault = commandError ?? state.fault ?? route?.fault;
@@ -142,6 +147,8 @@ function DesktopApp() {
         </select>
         {hasStarted ? <p id="microphone-locked" className="device-hint">{starting && state.connected ? t("common.preparing") : t("common.changeDevices")}</p> : null}
         <AudioLevel label={t("microphone.level")} value={route?.metrics.inputPeak ?? 0} active={running} />
+        <MicrophoneTest inputId={selection.inputId} outputId={testOutputId} denoise={selection.denoise}
+          available={state.connected && settings.ready && !updates.installing && snapshot?.shuttingDown !== true && testInputAvailable && physicalOutputs.some((device) => device.id === testOutputId)} visible={!helpOpen} />
         {running && route?.metrics.degraded ? <p className="notice" role="status">{t("common.degraded")}</p> : null}
         {!settings.ready && !settingsProblem ? <p role="status" className="hint">{settings.loading ? t("settings.loading") : t("common.waitingDevices")}</p> : null}
         {!active && settings.ready && selectionError ? <div className="notice"><p>{selectionError}</p><button className="text-button" onClick={() => navigate(true)}>{t("common.setupHelp")}</button></div> : null}

@@ -15,6 +15,7 @@ mod fake_route;
 mod headless;
 mod lifecycle;
 mod metrics;
+mod mic_test;
 mod overload;
 mod recovery;
 mod simulation;
@@ -37,6 +38,7 @@ pub use headless::{
     HeadlessMonitor, HeadlessMonitorConfig, HeadlessMonitorError, HeadlessMonitorSnapshot,
 };
 pub use metrics::RouteMetricsStore;
+pub use mic_test::{MicTestAction, MicTestController, MicTestPhase, MicTestStatus, MicTestVersion};
 pub use recovery::{
     RecoveryAction, RecoveryAttempt, RecoveryBudget, RouteRecoveryPolicy, audio_error_action,
     stream_issue_action,

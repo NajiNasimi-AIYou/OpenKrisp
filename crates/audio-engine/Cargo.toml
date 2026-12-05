@@ -17,6 +17,7 @@ denoise-core = { path = "../denoise-core" }
 denoise-dfn = { path = "../denoise-dfn" }
 platform-routing = { path = "../platform-routing" }
 ringbuf.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
