@@ -63,6 +63,22 @@ export interface MeetingRecordingSummary {
   incomplete: boolean;
   gaps: MeetingGap[];
   gapCount: number;
+  /** Older recordings predate the transcription sidecar. */
+  transcriptState?: MeetingTranscriptState;
+}
+
+export type MeetingTranscriptState = "notStarted" | "processing" | "ready" | "failed";
+export type MeetingTranscriptError = "cliMissing" | "modelMissing" | "processingFailed" | "interrupted" | "transcriptionBusy" | null;
+export interface MeetingTranscriptSegment {
+  source: "you" | "remote";
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+export interface MeetingTranscript {
+  state: MeetingTranscriptState;
+  segments: MeetingTranscriptSegment[];
+  error: MeetingTranscriptError;
 }
 
 /** A native-validated, finalized recording source. Loopback URLs are local-only. */
@@ -294,6 +310,8 @@ export const api = {
   listMeetingRecordings: () => invoke<MeetingRecordingSummary[]>("list_meeting_recordings"),
   deleteMeetingRecording: (id: string) => invoke<void>("delete_meeting_recording", { id }),
   meetingPlaybackSource: (id: string) => invoke<MeetingPlaybackSource>("meeting_playback_source", { id }),
+  getMeetingTranscript: (id: string) => invoke<MeetingTranscript>("get_meeting_transcript", { id }),
+  startMeetingTranscription: (id: string) => invoke<MeetingTranscript>("start_meeting_transcription", { id }),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

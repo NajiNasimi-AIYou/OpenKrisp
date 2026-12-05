@@ -15,6 +15,8 @@ use std::{
 use audio_engine::MeetingGap;
 use serde::{Deserialize, Serialize};
 
+use super::transcription::Segment;
+
 const HEADER_LEN: u64 = 44;
 const RATE: u32 = 48_000;
 const MAX_DATA_BYTES: u64 = u32::MAX as u64 - 36;
@@ -23,6 +25,11 @@ const ACTIVE: &str = "active.json";
 const ACTIVE_LOCK: &str = ".active.lock";
 const SUMMARY: &str = "summary.json";
 const SUMMARY_RESERVE: &str = ".summary.reserve";
+const TRANSCRIPT: &str = "transcript.json";
+const TRANSCRIPT_STATE: &str = "transcript-state.json";
+const TRANSCRIPT_OPERATION_LOCK: &str = ".transcripts.lock";
+const TRANSCRIPT_JOB_LOCK: &str = ".transcript.job.lock";
+const TRANSCRIPTION_WORK: &str = ".transcription-work";
 const WRITE_CHUNK_FRAMES: usize = 4096;
 
 #[derive(Clone)]
@@ -33,6 +40,9 @@ pub(crate) struct Store {
 struct StoreInner {
     root: PathBuf,
     active: Mutex<HashSet<String>>,
+    /// Serializes transcript publication with deletion. A transcript write can therefore never
+    /// recreate an entry after its delete has completed.
+    transcript_operation: Mutex<()>,
     #[cfg(test)]
     fail_next_summary: std::sync::atomic::AtomicBool,
 }
@@ -49,6 +59,43 @@ pub(crate) struct MeetingSummary {
     pub incomplete: bool,
     pub gaps: Vec<MeetingGap>,
     pub gap_count: u64,
+    #[serde(default)]
+    pub transcript_state: TranscriptState,
+}
+
+/// A deliberately small public state carried in meeting summaries. Transcript contents remain
+/// in their own private file and are fetched only for an explicitly selected meeting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TranscriptState {
+    #[default]
+    NotStarted,
+    Processing,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredTranscript {
+    pub segments: Vec<Segment>,
+    pub error: Option<TranscriptFailure>,
+}
+
+/// Kept separately so recording-list polling never has to deserialize potentially large text.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTranscriptState {
+    error: Option<TranscriptFailure>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TranscriptFailure {
+    CliMissing,
+    ModelMissing,
+    ProcessingFailed,
+    Interrupted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,6 +126,7 @@ impl Store {
             inner: Arc::new(StoreInner {
                 root,
                 active: Mutex::new(HashSet::new()),
+                transcript_operation: Mutex::new(()),
                 #[cfg(test)]
                 fail_next_summary: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -125,6 +173,7 @@ impl Store {
             incomplete: true,
             gaps: Vec::new(),
             gap_count: 0,
+            transcript_state: TranscriptState::NotStarted,
         };
         if let Err(error) = write_json_private(&directory.join(SUMMARY_RESERVE), &reserve) {
             drop(active_lock);
@@ -200,6 +249,7 @@ impl Store {
                             let _ = fs::remove_file(directory.join(SUMMARY_RESERVE));
                         }
                     }
+                    let _ = cleanup_stale_transcription_work(&directory);
                     continue;
                 }
                 // A torn/invalid manifest must not permanently hide an otherwise
@@ -240,6 +290,7 @@ impl Store {
                 incomplete: true,
                 gaps: Vec::new(),
                 gap_count: 0,
+                transcript_state: TranscriptState::NotStarted,
             };
             if write_json_private(&summary_path, &summary).is_err() {
                 continue;
@@ -252,6 +303,7 @@ impl Store {
             }
             let _ = fs::remove_file(directory.join(ACTIVE_LOCK));
             let _ = fs::remove_file(directory.join(SUMMARY_RESERVE));
+            let _ = cleanup_stale_transcription_work(&directory);
         }
         Ok(())
     }
@@ -285,6 +337,7 @@ impl Store {
                     summary.duration_ms =
                         complete_prefix_frames(&entry.path())? * 1_000 / RATE as u64;
                 }
+                summary.transcript_state = self.transcript_state(&entry.path())?;
                 result.push(summary);
             }
         }
@@ -293,9 +346,142 @@ impl Store {
     }
 
     pub(crate) fn delete(&self, id: &str) -> io::Result<()> {
+        let _operation = self.inner.transcript_operation.lock().map_err(lock_error)?;
+        let _process_lock = self.transcript_operation_lock()?;
         let directory = self.finalized_directory(id)?;
+        cleanup_stale_transcription_work(&directory)?;
         remove_entry_contents(&directory)?;
         fs::remove_dir(directory)
+    }
+
+    /// Resolves the only native paths accepted by the transcription worker. The caller supplies
+    /// an opaque library ID, never a path, and the same finalized-entry checks used by playback
+    /// guard against traversal and symlink substitution.
+    pub(crate) fn transcription_input(&self, id: &str) -> io::Result<(u64, [Option<PathBuf>; 2])> {
+        let directory = self.finalized_directory(id)?;
+        let summary: MeetingSummary = read_json(&directory.join(SUMMARY))?;
+        Ok((
+            summary.duration_ms,
+            [
+                summary.you.then(|| directory.join("you.wav")),
+                summary.remote.then(|| directory.join("remote.wav")),
+            ],
+        ))
+    }
+
+    pub(crate) fn model_dir(&self) -> PathBuf {
+        self.inner
+            .root
+            .parent()
+            .map(|parent| parent.join("models"))
+            // `ensure_root` already rejects a root without a parent, but keep this native-only
+            // fallback total for a manually constructed Store in tests.
+            .unwrap_or_else(|| PathBuf::from("models"))
+    }
+
+    pub(crate) fn transcript(&self, id: &str) -> io::Result<Option<StoredTranscript>> {
+        let directory = self.finalized_directory(id)?;
+        let path = directory.join(TRANSCRIPT);
+        if symlink_or_missing(&path)? {
+            return Ok(None);
+        }
+        read_json(&path).map(Some)
+    }
+
+    pub(crate) fn write_transcript(
+        &self,
+        id: &str,
+        transcript: &StoredTranscript,
+    ) -> io::Result<()> {
+        let _operation = self.inner.transcript_operation.lock().map_err(lock_error)?;
+        let _process_lock = self.transcript_operation_lock()?;
+        let directory = self.finalized_directory(id)?;
+        write_json_private(&directory.join(TRANSCRIPT), transcript)?;
+        write_json_private(
+            &directory.join(TRANSCRIPT_STATE),
+            &StoredTranscriptState {
+                error: transcript.error,
+            },
+        )
+    }
+
+    /// Cross-process job claim. The returned OS lock remains held by the worker until it has
+    /// committed its terminal transcript record; a process crash releases it automatically.
+    pub(crate) fn claim_transcription(&self, id: &str) -> io::Result<Option<File>> {
+        let directory = self.finalized_directory(id)?;
+        let path = directory.join(TRANSCRIPT_JOB_LOCK);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        private_file(&file)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Creates an app-private fixed scratch directory only after the worker has claimed this
+    /// entry. Reusing a fixed location makes crash leftovers recoverable without exposing an OS
+    /// temporary path or allowing old text/audio derivatives to survive deletion.
+    pub(crate) fn prepare_transcription_work(&self, id: &str) -> io::Result<PathBuf> {
+        let directory = self.finalized_directory(id)?;
+        clear_transcription_work(&directory)?;
+        let work = directory.join(TRANSCRIPTION_WORK);
+        create_private_directory(&work)?;
+        Ok(work)
+    }
+
+    pub(crate) fn clear_transcription_work(&self, id: &str) -> io::Result<()> {
+        let directory = self.finalized_directory(id)?;
+        clear_transcription_work(&directory)
+    }
+
+    fn transcript_state(&self, directory: &Path) -> io::Result<TranscriptState> {
+        let state_path = directory.join(TRANSCRIPT_STATE);
+        if !symlink_or_missing(&state_path)? {
+            let state: StoredTranscriptState = match read_json(&state_path) {
+                Ok(state) => state,
+                Err(_) => return Ok(TranscriptState::Failed),
+            };
+            return Ok(if state.error.is_some() {
+                TranscriptState::Failed
+            } else {
+                TranscriptState::Ready
+            });
+        }
+        // Upgrade compatibility for an artifact written by an older build without the tiny
+        // marker. New writes always take the cheap path above.
+        let path = directory.join(TRANSCRIPT);
+        if symlink_or_missing(&path)? {
+            return Ok(TranscriptState::NotStarted);
+        }
+        let transcript: StoredTranscript = match read_json(&path) {
+            Ok(transcript) => transcript,
+            Err(_) => return Ok(TranscriptState::Failed),
+        };
+        Ok(if transcript.error.is_some() {
+            TranscriptState::Failed
+        } else {
+            TranscriptState::Ready
+        })
+    }
+
+    fn transcript_operation_lock(&self) -> io::Result<File> {
+        self.ensure_root()?;
+        let path = self.inner.root.join(TRANSCRIPT_OPERATION_LOCK);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        private_file(&file)?;
+        file.lock()?;
+        Ok(file)
     }
 
     pub(crate) fn playback_path(&self, id: &str) -> io::Result<PathBuf> {
@@ -482,6 +668,7 @@ impl MeetingWriter {
             incomplete: interrupted || self.append_failed,
             gaps,
             gap_count,
+            transcript_state: TranscriptState::NotStarted,
         };
         let manifest_result = self.store.write_summary(&directory.join(SUMMARY), &summary);
         let published = if manifest_result.is_ok() {
@@ -494,6 +681,7 @@ impl MeetingWriter {
             fs::rename(directory.join(SUMMARY_RESERVE), directory.join(SUMMARY))?;
             MeetingSummary {
                 incomplete: true,
+                transcript_state: TranscriptState::NotStarted,
                 ..summary.clone()
             }
         };
@@ -683,6 +871,43 @@ fn complete_prefix_frames(directory: &Path) -> io::Result<u64> {
     Ok(frames.min(MAX_DATA_BYTES / 2))
 }
 
+fn clear_transcription_work(directory: &Path) -> io::Result<()> {
+    let work = directory.join(TRANSCRIPTION_WORK);
+    match fs::symlink_metadata(&work) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(invalid("invalid transcription work directory"))
+        }
+        Ok(_) => fs::remove_dir_all(work),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// A crash leaves the job lock file behind but releases its advisory lock. Only then may startup
+/// or deletion remove private scratch data. A live worker in another app instance is left alone.
+fn cleanup_stale_transcription_work(directory: &Path) -> io::Result<()> {
+    let work = directory.join(TRANSCRIPTION_WORK);
+    if !work.exists() {
+        return Ok(());
+    }
+    let lock_path = directory.join(TRANSCRIPT_JOB_LOCK);
+    let lock = match OpenOptions::new().read(true).write(true).open(lock_path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return clear_transcription_work(directory);
+        }
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock() {
+        Ok(()) => clear_transcription_work(directory),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "transcription job is still running",
+        )),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn remove_entry_contents(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -693,7 +918,13 @@ fn remove_entry_contents(directory: &Path) -> io::Result<()> {
             || !ty.is_file()
             || !matches!(
                 name.as_ref(),
-                "you.wav" | "remote.wav" | "playback.wav" | SUMMARY
+                "you.wav"
+                    | "remote.wav"
+                    | "playback.wav"
+                    | SUMMARY
+                    | TRANSCRIPT
+                    | TRANSCRIPT_STATE
+                    | TRANSCRIPT_JOB_LOCK
             )
         {
             return Err(invalid("refusing unsafe meeting entry"));
@@ -895,5 +1126,108 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn transcript_marker_is_small_and_legacy_entries_default_to_not_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("meetings"));
+        let writer = store.begin([true, false]).unwrap();
+        let id = writer.id().to_owned();
+        writer.finish(gaps(), 0, false).unwrap();
+        assert_eq!(
+            store.list().unwrap()[0].transcript_state,
+            TranscriptState::NotStarted
+        );
+
+        store
+            .write_transcript(
+                &id,
+                &StoredTranscript {
+                    segments: Vec::new(),
+                    error: Some(TranscriptFailure::Interrupted),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.list().unwrap()[0].transcript_state,
+            TranscriptState::Failed
+        );
+        assert!(
+            temp.path()
+                .join("meetings")
+                .join(&id)
+                .join(TRANSCRIPT_STATE)
+                .metadata()
+                .unwrap()
+                .len()
+                < 128
+        );
+    }
+
+    #[test]
+    fn delete_removes_transcript_artifacts_and_a_late_publish_cannot_resurrect_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("meetings"));
+        let writer = store.begin([true, false]).unwrap();
+        let id = writer.id().to_owned();
+        writer.finish(gaps(), 0, false).unwrap();
+        store.delete(&id).unwrap();
+        assert!(
+            store
+                .write_transcript(
+                    &id,
+                    &StoredTranscript {
+                        segments: Vec::new(),
+                        error: None,
+                    },
+                )
+                .is_err()
+        );
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn separate_stores_cannot_claim_the_same_transcription_job() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("meetings");
+        let first = Store::new(root.clone());
+        let writer = first.begin([true, false]).unwrap();
+        let id = writer.id().to_owned();
+        writer.finish(gaps(), 0, false).unwrap();
+        let claim = first
+            .claim_transcription(&id)
+            .unwrap()
+            .expect("first claim");
+        let second = Store::new(root);
+        assert!(second.claim_transcription(&id).unwrap().is_none());
+        drop(claim);
+        assert!(second.claim_transcription(&id).unwrap().is_some());
+    }
+
+    #[test]
+    fn recovery_and_delete_reclaim_fixed_private_transcription_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("meetings");
+        let store = Store::new(root.clone());
+        let writer = store.begin([true, false]).unwrap();
+        let id = writer.id().to_owned();
+        writer.finish(gaps(), 0, false).unwrap();
+        let work = root.join(&id).join(TRANSCRIPTION_WORK);
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join("private-chunk.wav"), b"derivative").unwrap();
+
+        Store::new(root.clone()).recover().unwrap();
+        assert!(!work.exists(), "stale crash scratch is removed on reopen");
+
+        let work = Store::new(root.clone())
+            .prepare_transcription_work(&id)
+            .unwrap();
+        fs::write(work.join("private-output.json"), b"derivative").unwrap();
+        store.delete(&id).unwrap();
+        assert!(
+            !root.join(id).exists(),
+            "delete removes all private derivatives"
+        );
     }
 }

@@ -618,7 +618,7 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         .map(|permission| permission.as_str().expect("permission is a string"))
         .collect::<Vec<_>>();
 
-    assert_eq!(permissions.len(), 24);
+    assert_eq!(permissions.len(), 26);
     assert!(permissions.contains(&"core:event:allow-listen"));
     assert!(permissions.contains(&"core:event:allow-unlisten"));
     assert!(!permissions.iter().any(|permission| {
@@ -642,6 +642,8 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         "start-meeting-recording",
         "stop-meeting-recording",
         "list-meeting-recordings",
+        "start-meeting-transcription",
+        "get-meeting-transcript",
         "delete-meeting-recording",
         "meeting-playback-source",
         "get-engine-snapshot",

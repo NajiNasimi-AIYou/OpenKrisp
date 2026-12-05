@@ -1,12 +1,27 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type MeetingRecordingStatus, type MeetingRecordingSummary } from "./api";
+import { api, type MeetingRecordingStatus, type MeetingRecordingSummary, type MeetingTranscript } from "./api";
 import { useI18n } from "./i18n";
 
 const idleStatus: MeetingRecordingStatus = {
   phase: "idle", youAvailable: false, remoteAvailable: false, you: false, remote: false,
   elapsedMs: 0, gapCount: 0, error: null,
 };
+
+const transcriptErrorKey = {
+  cliMissing: "meeting.transcriptCliMissing",
+  modelMissing: "meeting.transcriptModelMissing",
+  processingFailed: "meeting.transcriptProcessingFailed",
+  interrupted: "meeting.transcriptInterrupted",
+  transcriptionBusy: "meeting.transcriptBusy",
+} as const;
+
+const transcriptStateKey = {
+  notStarted: "meeting.transcriptStateNotStarted",
+  processing: "meeting.transcriptStateProcessing",
+  ready: "meeting.transcriptStateReady",
+  failed: "meeting.transcriptStateFailed",
+} as const;
 
 function duration(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -28,6 +43,10 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [playing, setPlaying] = useState<string | null>(null);
+  const [playerMeeting, setPlayerMeeting] = useState<string | null>(null);
+  const [activeSegment, setActiveSegment] = useState<string | null>(null);
+  const [expandedTranscript, setExpandedTranscript] = useState<string | null>(null);
+  const [transcripts, setTranscripts] = useState<Record<string, MeetingTranscript>>({});
   const [confirming, setConfirming] = useState<string | null>(null);
   const audio = useRef<HTMLAudioElement>(null);
   const sequence = useRef(0);
@@ -35,6 +54,38 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   const mounted = useRef(true);
   const initializedSources = useRef(false);
   const statusError = useRef(false);
+  const playbackRequest = useRef(0);
+  const playbackSession = useRef<{ request: number; id: string; startMs: number; endMs: number | null; key: string | null; awaitingSeek: boolean; seekReadyAt: number | null } | null>(null);
+  const passageTimer = useRef<number | null>(null);
+
+  const clearPassage = useCallback(() => {
+    if (passageTimer.current !== null) window.clearTimeout(passageTimer.current);
+    passageTimer.current = null;
+    if (playbackSession.current) playbackSession.current.endMs = null;
+    setActiveSegment(null);
+  }, []);
+
+  const stopAtPassageEnd = useCallback(() => {
+    if (audio.current) audio.current.pause();
+    clearPassage();
+    setPlaying(null);
+  }, [clearPassage]);
+
+  const schedulePassageEnd = useCallback(() => {
+    const session = playbackSession.current;
+    const player = audio.current;
+    if (!session || session.endMs === null || !player || player.paused) return;
+    if (passageTimer.current !== null) window.clearTimeout(passageTimer.current);
+    const checkEnd = () => {
+      const currentSession = playbackSession.current;
+      const currentPlayer = audio.current;
+      if (!currentSession || currentSession !== session || currentSession.endMs === null || !currentPlayer || currentPlayer.paused) return;
+      const remainingMs = currentSession.endMs - currentPlayer.currentTime * 1000;
+      if (remainingMs <= 0) { stopAtPassageEnd(); return; }
+      passageTimer.current = window.setTimeout(checkEnd, Math.max(20, remainingMs / Math.max(currentPlayer.playbackRate, 0.1)));
+    };
+    checkEnd();
+  }, [stopAtPassageEnd]);
 
   const refresh = useCallback(async (includeHistory = false) => {
     if (refreshing.current) return;
@@ -83,6 +134,10 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
     return () => window.clearInterval(timer);
   }, [refresh, status.phase]);
 
+  useEffect(() => () => {
+    if (passageTimer.current !== null) window.clearTimeout(passageTimer.current);
+  }, []);
+
   useEffect(() => {
     if (status.phase === "idle" && !loading) void refresh(true);
   // Only transition completion into a history refresh; including refresh would loop.
@@ -119,30 +174,90 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   }
 
   async function play(item: MeetingRecordingSummary) {
-    if (busy || !items.some(({ id }) => id === item.id)) return;
-    setBusy(true); setError(null);
+    await playPassage(item);
+  }
+
+  async function playPassage(item: MeetingRecordingSummary, startMs = 0, endMs: number | null = null, segmentKey: string | null = null) {
+    if (!items.some(({ id }) => id === item.id)) return;
+    const request = ++playbackRequest.current;
+    clearPassage();
+    playbackSession.current = null;
+    audio.current?.pause();
+    setPlaying(null);
+    setError(null);
     try {
       const source = await api.meetingPlaybackSource(item.id);
-      if (!mounted.current || !items.some(({ id }) => id === item.id)) return;
+      if (!mounted.current || request !== playbackRequest.current || !items.some(({ id }) => id === item.id)) return;
       if (audio.current) {
+        playbackSession.current = { request, id: item.id, startMs, endMs, key: segmentKey, awaitingSeek: true, seekReadyAt: null };
         audio.current.src = source.kind === "file" ? convertFileSrc(source.path) : source.url;
-        await audio.current.play();
+        audio.current.load();
+        setPlayerMeeting(item.id);
         setPlaying(item.id);
+        setActiveSegment(segmentKey);
       }
-    } catch { if (mounted.current) setError(t("meeting.playbackFailed")); }
-    finally { if (mounted.current) setBusy(false); }
+    } catch { if (mounted.current && request === playbackRequest.current) { clearPassage(); setPlaying(null); setError(t("meeting.playbackFailed")); } }
   }
 
   async function remove(item: MeetingRecordingSummary) {
     if (busy || !items.some(({ id }) => id === item.id)) return;
     setBusy(true); setError(null);
     try {
-      if (playing === item.id && audio.current) { audio.current.pause(); audio.current.removeAttribute("src"); audio.current.load(); setPlaying(null); }
+      if (playerMeeting === item.id && audio.current) { ++playbackRequest.current; playbackSession.current = null; clearPassage(); audio.current.pause(); audio.current.removeAttribute("src"); audio.current.load(); setPlaying(null); setPlayerMeeting(null); }
       await api.deleteMeetingRecording(item.id);
-      if (mounted.current) { setItems((current) => current.filter(({ id }) => id !== item.id)); setConfirming(null); }
+      if (mounted.current) { setItems((current) => current.filter(({ id }) => id !== item.id)); setTranscripts((current) => { const next = { ...current }; delete next[item.id]; return next; }); setConfirming(null); }
     } catch { if (mounted.current) setError(t("meeting.deleteFailed")); }
     finally { if (mounted.current) setBusy(false); }
   }
+
+  async function loadTranscript(item: MeetingRecordingSummary) {
+    try {
+      const transcript = await api.getMeetingTranscript(item.id);
+      if (mounted.current && items.some(({ id }) => id === item.id)) setTranscripts((current) => ({ ...current, [item.id]: transcript }));
+    } catch { if (mounted.current) setTranscripts((current) => ({ ...current, [item.id]: { state: "failed", segments: [], error: "processingFailed" } })); }
+  }
+
+  async function revealTranscript(item: MeetingRecordingSummary) {
+    if (expandedTranscript === item.id) { setExpandedTranscript(null); return; }
+    setExpandedTranscript(item.id);
+    if (transcriptFor(item).state !== "processing" && transcripts[item.id]) return;
+    await loadTranscript(item);
+  }
+
+  async function createTranscript(item: MeetingRecordingSummary) {
+    if (busy) return;
+    setBusy(true); setError(null);
+    try {
+      const transcript = await api.startMeetingTranscription(item.id);
+      if (mounted.current) setTranscripts((current) => ({ ...current, [item.id]: transcript }));
+    } catch (reason) { if (mounted.current) {
+      const code = typeof reason === "object" && reason && "code" in reason ? (reason as { code?: string }).code : undefined;
+      const transcript: MeetingTranscript = code === "transcriptionBusy"
+        ? { state: "notStarted", segments: [], error: "transcriptionBusy" }
+        : { state: "failed", segments: [], error: "processingFailed" };
+      setTranscripts((current) => ({ ...current, [item.id]: transcript }));
+    } }
+    finally { if (mounted.current) setBusy(false); }
+  }
+
+  const transcriptFor = (item: MeetingRecordingSummary) => transcripts[item.id] ?? { state: item.transcriptState ?? "notStarted", segments: [], error: null } as MeetingTranscript;
+
+  const beginPlayback = useCallback(() => {
+    const session = playbackSession.current;
+    if (!session || !session.awaitingSeek || session.request !== playbackRequest.current || !audio.current) return;
+    session.awaitingSeek = false;
+    session.seekReadyAt = Date.now();
+    void Promise.resolve(audio.current.play()).then(schedulePassageEnd).catch(() => {
+      if (mounted.current && session.request === playbackRequest.current) { clearPassage(); setPlaying(null); setError(t("meeting.playbackFailed")); }
+    });
+  }, [clearPassage, schedulePassageEnd, t]);
+
+  useEffect(() => {
+    const item = expandedTranscript ? items.find(({ id }) => id === expandedTranscript) : undefined;
+    if (!item || transcriptFor(item).state !== "processing") return;
+    const timer = window.setInterval(() => void loadTranscript(item), 1_000);
+    return () => window.clearInterval(timer);
+  }, [expandedTranscript, items, transcripts]);
 
   const statusText = loading ? t("meeting.loading") : recording ? t("meeting.recording", { elapsed: duration(status.elapsedMs) })
     : finalizing ? t("meeting.saving") : status.phase === "error" || error ? t("meeting.attention") : t("meeting.ready");
@@ -166,12 +281,91 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
       {error ? <p className="meeting-error" role="alert">{error} <button className="text-button" onClick={() => void refresh(true)}>{t("meeting.retry")}</button></p> : null}
       {!recording && !finalizing ? <button className="primary meeting-start" disabled={busy || !available || !selected} onClick={() => void start()}>{t("meeting.record")}</button> : null}
       <div className="meeting-history" aria-live="polite"><h3>{t("meeting.history")}</h3>
-        {loading ? <p>{t("meeting.loading")}</p> : items.length === 0 ? <p>{t("meeting.empty")}</p> : <ul>{items.map((item) => <li key={item.id} className="meeting-item">
-          <div><strong>{new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }).format(item.startedAtMs)}</strong><span>{duration(item.durationMs)} · {sourceLabel(item, t)}</span>{item.incomplete ? <em>{t("meeting.interrupted")}</em> : null}{item.gapCount > 0 ? <em>{t("meeting.gaps", { count: item.gapCount })}</em> : null}{item.gaps.map((gap, index) => <em key={`${gap.source}-${gap.startMs}-${index}`}>{gap.source === "you" ? t("meeting.sourceYou") : t("meeting.sourceRemote")}: {duration(gap.startMs)}–{duration(gap.endMs)}</em>)}</div>
-          <div className="meeting-item-actions"><button className="secondary" disabled={busy} onClick={() => void play(item)}>{playing === item.id ? t("meeting.playing") : t("meeting.play")}</button>{confirming === item.id ? <><span className="meeting-confirm">{t("meeting.deleteConfirm")}</span><button className="secondary" disabled={busy} onClick={() => void remove(item)}>{t("meeting.delete")}</button><button className="text-button" onClick={() => setConfirming(null)}>{t("meeting.cancel")}</button></> : <button className="text-button" disabled={busy} onClick={() => setConfirming(item.id)}>{t("meeting.delete")}</button>}</div>
-        </li>)}</ul>}
+        {loading ? <p>{t("meeting.loading")}</p> : items.length === 0 ? <p>{t("meeting.empty")}</p> : <ul>{items.map((item) => <MeetingHistoryItem
+          key={item.id}
+          item={item}
+          language={language}
+          transcript={transcriptFor(item)}
+          transcriptExpanded={expandedTranscript === item.id}
+          confirming={confirming === item.id}
+          playing={playing === item.id}
+          activeSegment={activeSegment}
+          busy={busy}
+          t={t}
+          onPlay={() => void play(item)}
+          onTranscript={() => void revealTranscript(item)}
+          onCreateTranscript={() => void createTranscript(item)}
+          onPlayPassage={(startMs, endMs, key) => void playPassage(item, startMs, endMs, key)}
+          onRefreshTranscript={() => void loadTranscript(item)}
+          onConfirmDelete={() => setConfirming(item.id)}
+          onCancelDelete={() => setConfirming(null)}
+          onDelete={() => void remove(item)}
+        />)}</ul>}
       </div>
-      <audio ref={audio} controls onLoadedMetadata={() => setError(null)} onError={() => { setPlaying(null); setError(t("meeting.playbackFailed")); }} onEnded={() => setPlaying(null)} hidden={!playing} />
+      <audio
+        ref={audio}
+        controls
+        hidden={!playerMeeting}
+        onLoadedMetadata={() => {
+          const session = playbackSession.current;
+          if (!session || session.request !== playbackRequest.current || !audio.current) return;
+          const target = Math.max(0, session.startMs / 1000);
+          audio.current.currentTime = target;
+          if (target === 0 && !audio.current.seeking) beginPlayback();
+        }}
+        onSeeked={() => {
+          beginPlayback();
+        }}
+        onSeeking={() => {
+          const session = playbackSession.current;
+          const internalSeek = Boolean(session?.awaitingSeek) || Boolean(session && session.seekReadyAt !== null && Date.now() - session.seekReadyAt < 500);
+          if (!internalSeek) clearPassage();
+        }}
+        onPlaying={schedulePassageEnd}
+        onPause={() => {
+          if (passageTimer.current !== null) window.clearTimeout(passageTimer.current);
+          passageTimer.current = null;
+        }}
+        onRateChange={schedulePassageEnd}
+        onTimeUpdate={() => {
+          const session = playbackSession.current;
+          if (session && session.endMs !== null && audio.current && audio.current.currentTime * 1000 >= session.endMs) stopAtPassageEnd();
+        }}
+        onError={() => { clearPassage(); setPlaying(null); setError(t("meeting.playbackFailed")); }}
+        onEnded={() => { clearPassage(); setPlaying(null); playbackSession.current = null; }}
+      />
     </div> : null}
+  </section>;
+}
+
+function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, confirming, playing, activeSegment, busy, t, onPlay, onTranscript, onCreateTranscript, onPlayPassage, onRefreshTranscript, onConfirmDelete, onCancelDelete, onDelete }: { item: MeetingRecordingSummary; language: string; transcript: MeetingTranscript; transcriptExpanded: boolean; confirming: boolean; playing: boolean; activeSegment: string | null; busy: boolean; t: ReturnType<typeof useI18n>["t"]; onPlay: () => void; onTranscript: () => void; onCreateTranscript: () => void; onPlayPassage: (startMs: number, endMs: number, key: string) => void; onRefreshTranscript: () => void; onConfirmDelete: () => void; onCancelDelete: () => void; onDelete: () => void }) {
+  return <li className="meeting-item">
+    <div className="meeting-item-details">
+      <strong>{new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }).format(item.startedAtMs)}</strong>
+      <span>{duration(item.durationMs)} · {sourceLabel(item, t)}</span>
+      <span>{t("meeting.transcriptState", { state: t(transcriptStateKey[transcript.state]) })}</span>
+      {item.incomplete ? <em>{t("meeting.interrupted")}</em> : null}
+      {item.gapCount > 0 ? <em>{t("meeting.gaps", { count: item.gapCount })}</em> : null}
+      {item.gaps.map((gap, index) => <em key={`${gap.source}-${gap.startMs}-${index}`}>{gap.source === "you" ? t("meeting.sourceYou") : t("meeting.sourceRemote")}: {duration(gap.startMs)}–{duration(gap.endMs)}</em>)}
+    </div>
+    <div className="meeting-item-actions">
+      <button className="secondary" disabled={busy} onClick={onPlay}>{playing ? t("meeting.playing") : t("meeting.play")}</button>
+      <button className="secondary" aria-expanded={transcriptExpanded} aria-controls={`transcript-${item.id}`} disabled={busy} onClick={onTranscript}>{t("meeting.transcript")}</button>
+      {confirming ? <><span className="meeting-confirm">{t("meeting.deleteConfirm")}</span><button className="secondary" disabled={busy} onClick={onDelete}>{t("meeting.delete")}</button><button className="text-button" onClick={onCancelDelete}>{t("meeting.cancel")}</button></> : <button className="text-button" disabled={busy} onClick={onConfirmDelete}>{t("meeting.delete")}</button>}
+    </div>
+    {transcriptExpanded ? <Transcript item={item} transcript={transcript} activeSegment={activeSegment} busy={busy} t={t} onCreate={onCreateTranscript} onPlay={onPlayPassage} onRefresh={onRefreshTranscript} /> : null}
+  </li>;
+}
+
+function Transcript({ item, transcript, activeSegment, busy, t, onCreate, onPlay, onRefresh }: { item: MeetingRecordingSummary; transcript: MeetingTranscript; activeSegment: string | null; busy: boolean; t: ReturnType<typeof useI18n>["t"]; onCreate: () => void; onPlay: (startMs: number, endMs: number, key: string) => void; onRefresh: () => void }) {
+  const error = transcript.error ? t(transcriptErrorKey[transcript.error]) : null;
+  const failed = transcript.state === "failed" || transcript.error === "transcriptionBusy";
+  return <section className="meeting-transcript" id={`transcript-${item.id}`} aria-label={t("meeting.transcript")}>
+    {transcript.state === "notStarted" && !failed ? <><p>{t("meeting.transcriptReady")}</p><button className="secondary" disabled={busy} onClick={onCreate}>{t("meeting.createTranscript")}</button></> : null}
+    {transcript.state === "processing" ? <p role="status">{t("meeting.transcriptWorking")}</p> : null}
+    {failed ? <p className="meeting-error" role="alert">{error} {transcript.error === "cliMissing" || transcript.error === "modelMissing" ? <a href="https://github.com/NajiNasimi-AIYou/OpenKrisp/blob/main/docs/INSTALLATION.md#local-transcripts-optional" target="_blank" rel="noreferrer">{t("meeting.transcriptSetup")}</a> : null} <button className="text-button" disabled={busy} onClick={onCreate}>{t("meeting.retry")}</button></p> : null}
+    {transcript.state === "ready" && transcript.segments.length === 0 ? <p>{t("meeting.transcriptEmpty")}</p> : null}
+    {transcript.state === "ready" && transcript.segments.length > 0 ? <div className="meeting-transcript-segments">{transcript.segments.map((segment, index) => { const key = `${item.id}-${segment.startMs}-${index}`; return <button key={key} className={`meeting-transcript-segment ${activeSegment === key ? "is-active" : ""}`} aria-pressed={activeSegment === key} onClick={() => onPlay(segment.startMs, segment.endMs, key)}><span>{segment.source === "you" ? t("meeting.sourceYou") : t("meeting.sourceRemote")} · {duration(segment.startMs)}</span><span>{segment.text}</span></button>; })}</div> : null}
+    {transcript.state === "processing" ? <button className="text-button meeting-transcript-refresh" onClick={onRefresh}>{t("meeting.refreshTranscript")}</button> : null}
   </section>;
 }
