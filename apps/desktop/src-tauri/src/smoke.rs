@@ -3,8 +3,8 @@ use crate::{
     config_store::ConfigStore,
     state::{AppState, EngineControl},
 };
-use audio_engine::{EngineCommand, EngineError};
-use audio_protocol::{EngineSnapshot, PipelineState, RouteSnapshot};
+use audio_engine::{EngineCommand, EngineError, MicTestPhase};
+use audio_protocol::{DenoiseSettings, EngineSnapshot, PipelineState, RouteSnapshot};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -178,12 +178,32 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
             wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision == 1);
             record(&app, "native_webview_ipc");
             record(&app, "frontend_renders_native_state");
+            if fixture {
+                // An empty device identifier is rejected before CPAL enumerates or opens a
+                // device. This establishes a non-idle private session without recording from
+                // hardware, so the close handler's discard is observable end-to-end.
+                app.state::<AppState>().mic_test.start(
+                    String::new(),
+                    String::new(),
+                    DenoiseSettings::default(),
+                );
+                wait_until(|| {
+                    app.state::<AppState>().mic_test.status().phase == MicTestPhase::Error
+                });
+                record(&app, "fixture_mic_test_reaches_error_without_capture");
+            }
             let window = app.get_webview_window("main").unwrap();
             on_main(&app, |app| {
                 app.get_webview_window("main").unwrap().close().unwrap()
             });
             wait_until(|| !window.is_visible().unwrap());
             record(&app, "close_hides_window");
+            assert_eq!(
+                app.state::<AppState>().mic_test.status().phase,
+                MicTestPhase::Idle,
+                "closing the webview discards any private microphone test"
+            );
+            record(&app, "close_discards_mic_test");
             if fixture {
                 assert_eq!(
                     app.state::<AppState>()

@@ -17,7 +17,9 @@ mod updates;
 
 use std::sync::atomic::Ordering;
 
-use audio_engine::{AudioEngine, AudioEngineConfig, DEFAULT_MODEL_RESOURCE_PATH};
+use audio_engine::{
+    AudioEngine, AudioEngineConfig, DEFAULT_MODEL_RESOURCE_PATH, MicTestController,
+};
 use tauri::{Manager, RunEvent, WindowEvent, path::BaseDirectory};
 
 use crate::{config_store::ConfigStore, events::spawn_event_bridge, state::AppState};
@@ -31,6 +33,9 @@ fn with_invoke_handler<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::
         commands::stop_route,
         commands::update_route_settings,
         commands::set_route_bypass,
+        commands::start_mic_test,
+        commands::get_mic_test_status,
+        commands::control_mic_test,
         commands::get_engine_snapshot,
         commands::get_settings,
         commands::save_settings,
@@ -71,12 +76,13 @@ pub fn run() -> tauri::Result<()> {
                     return Ok(());
                 }
             }
+            let mic_test = MicTestController::new(engine_config.model_path.clone());
             let mut engine = AudioEngine::start(engine_config)?;
             let event_receiver = engine
                 .take_event_receiver()
                 .ok_or("audio engine event receiver was already taken")?;
             let event_bridge = spawn_event_bridge(app.handle().clone(), event_receiver)?;
-            app.manage(AppState::new(engine, config_store, event_bridge)?);
+            app.manage(AppState::new(engine, config_store, event_bridge, mic_test)?);
             tray::install(app)?;
             updates::start_scheduler(app.handle());
             Ok(())
@@ -84,12 +90,20 @@ pub fn run() -> tauri::Result<()> {
         .on_page_load(|webview, payload| {
             #[cfg(feature = "desktop-smoke")]
             smoke::page_loaded(webview, payload);
+            if let Some(state) = webview.app_handle().try_state::<AppState>() {
+                // A webview reload has no surviving client poller. Cancel a stale private
+                // session instead of leaving microphone capture running in the background.
+                state.discard_mic_test();
+            }
             #[cfg(not(feature = "desktop-smoke"))]
-            let _ = (webview, payload);
+            let _ = payload;
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    state.discard_mic_test();
+                }
                 let _ = window.hide();
             }
         });

@@ -21,9 +21,10 @@ def main():
             if not source.is_file():
                 raise RuntimeError(f"native {mode} produced no report (exit {result.returncode}): {result.stderr}")
             report = json.loads(source.read_text())
-            required = {"packaged_model_integrity", "native_webview_ipc", "frontend_renders_native_state", "close_hides_window", "tray_show_restores_window", "reload_reconciles_native_state", "quit_flushes_settings_and_finishes_shutdown"}
+            required = {"packaged_model_integrity", "native_webview_ipc", "frontend_renders_native_state", "close_hides_window", "close_discards_mic_test", "tray_show_restores_window", "reload_reconciles_native_state", "quit_flushes_settings_and_finishes_shutdown"}
             if mode == "fixture":
                 required.add("hidden_routes_preserved")
+                required.add("fixture_mic_test_reaches_error_without_capture")
             if result.returncode or not report.get("passed") or not required <= set(report["evidence"]):
                 raise RuntimeError(f"native {mode} failed: {report}; {result.stderr}")
             (args.output / f"{mode}.json").write_text(json.dumps(report, indent=2) + "\n")
