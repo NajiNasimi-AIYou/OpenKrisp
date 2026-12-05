@@ -147,6 +147,13 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
             const scheme = audio.currentSrc ? new URL(audio.currentSrc).protocol : 'none';
             return `media error=${{audio.error?.code ?? 'none'}} ready=${{audio.readyState}} network=${{audio.networkState}} scheme=${{scheme}}`;
         }};
+        // Failure-only state: retain platform-relevant media observations without exposing the
+        // loopback URL, whose query includes an ephemeral bearer token.
+        const mediaState = (audio) => {{
+            const playedEnd = audio.played.length ? audio.played.end(audio.played.length - 1) : 0;
+            const seekableEnd = audio.seekable.length ? audio.seekable.end(audio.seekable.length - 1) : 0;
+            return `${{mediaFailure(audio)}} paused=${{audio.paused}} ended=${{audio.ended}} current=${{audio.currentTime.toFixed(3)}} played=${{audio.played.length}}/${{playedEnd.toFixed(3)}} seekable=${{audio.seekable.length}}/${{seekableEnd.toFixed(3)}} uiError=${{document.querySelector('.meeting-error') ? 'present' : 'none'}}`;
+        }};
         {starts}
         const micTest = await invoke('get_mic_test_status');
         if (!micTest || !micTest.phase) throw Error('mic test IPC unavailable');
@@ -196,15 +203,54 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
                 if (Date.now() > historyDeadline) throw Error(`native playback audio did not load: ${{mediaFailure(audio)}}`);
                 await new Promise(resolve => setTimeout(resolve, 25));
             }}
-            const target = Math.min(audio.duration / 2, 0.02);
+            let seekableStart = 0;
+            let seekableEnd = 0;
+            while (true) {{
+                if (audio.error) throw Error(mediaFailure(audio));
+                if (audio.seekable.length) {{
+                    const index = audio.seekable.length - 1;
+                    seekableStart = audio.seekable.start(index);
+                    seekableEnd = audio.seekable.end(index);
+                    if (Number.isFinite(seekableStart) && Number.isFinite(seekableEnd) && seekableEnd - seekableStart >= 1) break;
+                }}
+                if (Date.now() > historyDeadline) throw Error(`native playback has no usable seekable range: ${{mediaFailure(audio)}}`);
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            // Let the actual Play control start the media clock before freezing it for a seek.
+            const beforePlayback = audio.currentTime;
+            while (true) {{
+                if (audio.error) throw Error(mediaFailure(audio));
+                const playedEnd = audio.played.length ? audio.played.end(audio.played.length - 1) : 0;
+                const completedPlayback = audio.ended && audio.played.length > 0 && playedEnd > 0;
+                const advancedPlayback = audio.currentTime > beforePlayback && !audio.paused && !audio.seeking;
+                if (advancedPlayback || completedPlayback) break;
+                if (Date.now() > historyDeadline) throw Error(`native playback did not settle: ${{mediaState(audio)}}`);
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
             audio.pause();
+            while (!audio.paused || audio.seeking) {{
+                if (Date.now() > historyDeadline) throw Error(`native playback did not pause before seek: ${{mediaFailure(audio)}}`);
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            const initialTime = audio.currentTime;
+            const span = seekableEnd - seekableStart;
+            // Use the opposite third of the playable range from the current position. This is
+            // deliberately far from zero and guarantees a meaningful, non-no-op transition.
+            const target = seekableStart + span * (initialTime <= seekableStart + span / 2 ? 2 / 3 : 1 / 3);
             const seeked = new Promise((resolve, reject) => {{
                 const timeout = setTimeout(() => reject(Error(`native playback seek timed out: ${{mediaFailure(audio)}}`)), 3000);
                 audio.addEventListener('seeked', () => {{ clearTimeout(timeout); resolve(); }}, {{ once: true }});
             }});
             audio.currentTime = target;
             await seeked;
-            if (!(audio.currentTime > 0 && Math.abs(audio.currentTime - target) < 0.02)) throw Error(`native playback seek missed target: ${{mediaFailure(audio)}}`);
+            while (audio.seeking) {{
+                if (Date.now() > historyDeadline) throw Error(`native playback seek did not settle: ${{mediaFailure(audio)}}`);
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            const actualTime = audio.currentTime;
+            if (!(Math.abs(actualTime - target) <= 0.1 && Math.abs(actualTime - initialTime) >= 0.2)) {{
+                throw Error(`native playback seek missed target: ${{mediaState(audio)}} actual=${{actualTime.toFixed(3)}} target=${{target.toFixed(3)}} initial=${{initialTime.toFixed(3)}} seekableEnd=${{seekableEnd.toFixed(3)}} duration=${{audio.duration.toFixed(3)}}`);
+            }}
             const remove = item.querySelector('.meeting-item-actions button.text-button');
             remove.click();
             while (!item.querySelector('.meeting-confirm')) {{
@@ -367,7 +413,9 @@ fn feed_recording_fixture<R: Runtime>(app: &AppHandle<R>) {
     let smoke = app.state::<SmokeState>();
     let mut writers = smoke.recording_writers.lock().unwrap();
     let writers = writers.as_mut().expect("fixture writers remain available");
-    for step in 0..64 {
+    // At 5 ms cadence this makes a 1.6 s real-time recording. It leaves enough playable
+    // interior range for the native browser seek probe without relying on sub-frame timing.
+    for step in 0..320 {
         let now = audio_engine::NativeAudioTaps::default()
             .recording_sources()
             .now_ns();
