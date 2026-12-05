@@ -25,6 +25,17 @@ export interface DenoiseSettings {
   postFilterEnabled: boolean;
 }
 
+export type MicTestPhase = "idle" | "preparing" | "recording" | "processing" | "ready" | "playing" | "error";
+export type MicTestVersion = "original" | "cleaned";
+export interface MicTestStatus {
+  phase: MicTestPhase;
+  version: MicTestVersion;
+  positionMs: number;
+  durationMs: number;
+  error: string | null;
+}
+export type MicTestAction = "finish" | "play" | "pause" | "original" | "cleaned" | "discard";
+
 export interface AudioFormat {
   sampleRateHz: number;
   channels: number;
@@ -237,6 +248,10 @@ export const api = {
     invoke<void>("update_route_settings", { request: { routeId, denoise } }),
   setRouteBypass: (routeId: string, bypassed: boolean) =>
     invoke<void>("set_route_bypass", { request: { routeId, bypassed } }),
+  startMicTest: (request: { inputId: string; outputId: string; denoise: DenoiseSettings }) =>
+    invoke<MicTestStatus>("start_mic_test", request),
+  getMicTestStatus: () => invoke<MicTestStatus>("get_mic_test_status"),
+  controlMicTest: (action: MicTestAction) => invoke<MicTestStatus>("control_mic_test", { action }),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

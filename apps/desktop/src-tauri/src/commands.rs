@@ -1,5 +1,5 @@
-use audio_engine::EngineCommand;
-use audio_protocol::{DeviceInventory, EngineSnapshot, RouteId};
+use audio_engine::{EngineCommand, MicTestAction, MicTestStatus};
+use audio_protocol::{DenoiseSettings, DeviceInventory, EngineSnapshot, RouteId};
 use tauri::State;
 
 use crate::{
@@ -66,6 +66,31 @@ pub fn set_route_bypass(
 #[tauri::command]
 pub fn get_engine_snapshot(state: State<'_, AppState>) -> Result<EngineSnapshot, ApiError> {
     Ok(state.engine.snapshot())
+}
+
+/// Starts an isolated, bounded microphone-test session. It never creates or
+/// changes a live route, so a call can remain active while this preview runs.
+#[tauri::command]
+pub fn start_mic_test(
+    input_id: String,
+    output_id: String,
+    denoise: DenoiseSettings,
+    state: State<'_, AppState>,
+) -> MicTestStatus {
+    state.mic_test.start(input_id, output_id, denoise)
+}
+
+#[tauri::command]
+pub fn get_mic_test_status(state: State<'_, AppState>) -> MicTestStatus {
+    state.mic_test.status()
+}
+
+#[tauri::command]
+pub fn control_mic_test(action: String, state: State<'_, AppState>) -> MicTestStatus {
+    match action.parse::<MicTestAction>() {
+        Ok(action) => state.mic_test.control(action),
+        Err(error) => state.mic_test.report_error(error),
+    }
 }
 
 #[tauri::command]

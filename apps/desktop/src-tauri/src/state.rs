@@ -7,7 +7,9 @@ use std::{
     thread::JoinHandle,
 };
 
-use audio_engine::{AudioEngine, AudioEngineHandle, EngineCommand, EngineError};
+use audio_engine::{
+    AudioEngine, AudioEngineHandle, EngineCommand, EngineError, MicTestAction, MicTestController,
+};
 use audio_protocol::{EngineSnapshot, PipelineState, RouteConfig, RouteId};
 
 use crate::{config_store::ConfigStore, settings_writer::SettingsWriter};
@@ -42,6 +44,7 @@ impl EngineControl for AudioEngineHandle {
 pub struct AppState {
     pub(crate) engine: Arc<dyn EngineControl>,
     pub(crate) settings_writer: SettingsWriter,
+    pub(crate) mic_test: MicTestController,
     pub(crate) shutdown_started: AtomicBool,
     pub(crate) shutdown_finished: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
@@ -53,6 +56,7 @@ impl AppState {
         engine: AudioEngine,
         config_store: ConfigStore,
         event_bridge: JoinHandle<()>,
+        mic_test: MicTestController,
     ) -> Result<Self, std::io::Error> {
         let settings_writer = SettingsWriter::start(config_store)?;
         let handle = Arc::new(engine.handle());
@@ -60,6 +64,7 @@ impl AppState {
             update_gate: Mutex::default(),
             engine: handle,
             settings_writer,
+            mic_test,
             shutdown_started: AtomicBool::new(false),
             shutdown_finished: AtomicBool::new(false),
             lifecycle: Mutex::new(Lifecycle {
@@ -74,6 +79,7 @@ impl AppState {
         Self {
             update_gate: Mutex::default(),
             settings_writer: SettingsWriter::start(config_store).expect("settings writer starts"),
+            mic_test: MicTestController::new(std::path::PathBuf::new()),
             shutdown_started: AtomicBool::new(false),
             shutdown_finished: AtomicBool::new(false),
             engine,
@@ -157,8 +163,15 @@ impl AppState {
         !gate.installing && !self.shutdown_started.swap(true, Ordering::AcqRel)
     }
 
+    /// Cancels the private test without touching route state. This is deliberately
+    /// nonblocking so close/hide handlers never wait for CoreAudio callbacks.
+    pub(crate) fn discard_mic_test(&self) {
+        let _ = self.mic_test.control(MicTestAction::Discard);
+    }
+
     /// Idempotently stops active routes, joins the supervisor, then joins the event bridge.
     pub fn shutdown(&self) -> Result<(), EngineError> {
+        self.mic_test.shutdown();
         self.settings_writer.close();
         let mut lifecycle = match self.lifecycle.lock() {
             Ok(lifecycle) => lifecycle,

@@ -380,6 +380,77 @@ fn incoming_ipc_defaults_to_bypass_and_rejects_pcm_and_virtual_destinations() {
 }
 
 #[test]
+fn mic_test_ipc_uses_camel_case_metadata_and_never_touches_live_routes_or_settings() {
+    let directory = tempfile::tempdir().expect("temporary settings directory");
+    let harness = Harness::new(&directory.path().join("settings.json"));
+    let live_route = harness
+        .invoke("get_engine_snapshot", json!({}))
+        .expect("live route snapshot");
+    let settings = harness
+        .invoke("get_settings", json!({}))
+        .expect("settings snapshot");
+
+    let idle = harness
+        .invoke("get_mic_test_status", json!({}))
+        .expect("initial mic test status");
+    assert_mic_test_metadata(&idle, &["idle"]);
+    assert_eq!(idle["version"], "original");
+
+    // These names cannot resolve to a physical device. The controller may report
+    // preparing or its expected device-open error, but must never capture hardware.
+    let started = harness
+        .invoke(
+            "start_mic_test",
+            json!({
+                "inputId": "test:unavailable-microphone",
+                "outputId": "test:unavailable-speaker",
+                "denoise": denoise_json(18.0),
+            }),
+        )
+        .expect("camelCase mic test start IPC");
+    assert_mic_test_metadata(&started, &["preparing", "recording", "error"]);
+
+    let status = harness
+        .invoke("get_mic_test_status", json!({}))
+        .expect("mic test status IPC");
+    assert_mic_test_metadata(&status, &["preparing", "recording", "error"]);
+
+    let invalid_action = harness
+        .invoke("control_mic_test", json!({ "action": "restart" }))
+        .expect("invalid action is represented in mic test status");
+    assert_mic_test_metadata(&invalid_action, &["error"]);
+    assert_eq!(invalid_action["error"], "Mic test action is invalid.");
+
+    let discarded = harness
+        .invoke("control_mic_test", json!({ "action": "discard" }))
+        .expect("discard mic test IPC");
+    assert_mic_test_metadata(&discarded, &["idle"]);
+    assert_eq!(
+        harness
+            .invoke("get_mic_test_status", json!({}))
+            .expect("discarded mic test remains idle"),
+        discarded
+    );
+
+    assert_eq!(
+        harness
+            .invoke("get_engine_snapshot", json!({}))
+            .expect("mic test leaves live route configuration untouched"),
+        live_route
+    );
+    assert_eq!(
+        harness
+            .invoke("get_settings", json!({}))
+            .expect("mic test leaves user settings untouched"),
+        settings
+    );
+    assert!(
+        harness.engine.commands().is_empty(),
+        "the isolated mic test must not send live-route engine commands"
+    );
+}
+
+#[test]
 fn aec_opt_out_and_metadata_cross_the_real_command_boundary_without_pcm() {
     let directory = tempfile::tempdir().unwrap();
     let harness = Harness::new(&directory.path().join("settings.json"));
@@ -639,6 +710,28 @@ fn assert_contains_no_pcm(value: &Value) {
         Value::Array(values) => values.iter().for_each(assert_contains_no_pcm),
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
+}
+
+fn assert_mic_test_metadata(status: &Value, expected_phases: &[&str]) {
+    let fields = status.as_object().expect("mic test status is an object");
+    assert_eq!(
+        fields.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["durationMs", "error", "phase", "positionMs", "version"],
+        "mic test IPC exposes only phase and playback metadata"
+    );
+    let phase = status["phase"].as_str().expect("phase is a string");
+    assert!(
+        expected_phases.contains(&phase),
+        "unexpected phase {phase}; expected one of {expected_phases:?}"
+    );
+    assert!(matches!(
+        status["version"].as_str(),
+        Some("original" | "cleaned")
+    ));
+    assert!(status["positionMs"].is_u64());
+    assert!(status["durationMs"].is_u64());
+    assert!(status["error"].is_null() || status["error"].is_string());
+    assert_contains_no_pcm(status);
 }
 
 fn local_app_url() -> &'static str {
