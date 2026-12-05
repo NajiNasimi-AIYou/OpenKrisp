@@ -13,6 +13,8 @@ const COMMANDS: &[&str] = &[
     "start_meeting_recording",
     "stop_meeting_recording",
     "list_meeting_recordings",
+    "start_meeting_transcription",
+    "get_meeting_transcript",
     "delete_meeting_recording",
     "meeting_playback_source",
     "get_engine_snapshot",

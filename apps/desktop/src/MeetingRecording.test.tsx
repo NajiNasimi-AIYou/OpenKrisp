@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const apiMocks = vi.hoisted(() => ({
   getMeetingRecordingStatus: vi.fn(), startMeetingRecording: vi.fn(), stopMeetingRecording: vi.fn(),
   listMeetingRecordings: vi.fn(), deleteMeetingRecording: vi.fn(), meetingPlaybackSource: vi.fn(),
+  getMeetingTranscript: vi.fn(), startMeetingTranscription: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => false, invoke: vi.fn() }));
 vi.mock("./api", () => ({ api: apiMocks }));
@@ -27,6 +28,7 @@ beforeEach(() => {
   apiMocks.startMeetingRecording.mockResolvedValue(recording);
   apiMocks.stopMeetingRecording.mockResolvedValue({ ...ready, phase: "finalizing" });
   apiMocks.meetingPlaybackSource.mockResolvedValue({ kind: "file", path: "/safe/meetings/local-1/playback.wav" });
+  apiMocks.getMeetingTranscript.mockResolvedValue({ state: "notStarted", segments: [], error: null });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
@@ -88,16 +90,78 @@ describe("MeetingRecording", () => {
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it("surfaces a native playback error and returns the player to an inactive state", async () => {
+  it("surfaces a native playback error while keeping the selected meeting player available", async () => {
     await render(); await click("Play");
     const player = host.querySelector("audio")!;
     await act(async () => player.dispatchEvent(new Event("error")));
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("Could not play");
-    expect(player.hidden).toBe(true);
+    expect(player.hidden).toBe(false);
   });
 
   it("does not delete when the inline confirmation is cancelled", async () => {
     await render(); await click("Delete"); await click("Cancel");
     expect(apiMocks.deleteMeetingRecording).not.toHaveBeenCalled();
+  });
+
+  it("creates a transcript on demand and plays a selected bounded passage after metadata", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", error: null, segments: [
+      { source: "you", startMs: 1_250, endMs: 2_000, text: "Could you share the notes?" },
+    ] });
+    await render(); await click("Transcript");
+    expect(apiMocks.getMeetingTranscript).toHaveBeenCalledWith("local-1");
+    const segment = host.querySelector(".meeting-transcript-segment") as HTMLButtonElement;
+    expect(segment.textContent).toContain("You · 0:01");
+    await act(async () => segment.click());
+    const player = host.querySelector("audio")!;
+    expect(player.hidden).toBe(false);
+    await act(async () => player.dispatchEvent(new Event("loadedmetadata")));
+    await act(async () => player.dispatchEvent(new Event("seeked")));
+    expect(player.currentTime).toBeCloseTo(1.25);
+    await act(async () => { player.currentTime = 2; player.dispatchEvent(new Event("timeupdate")); });
+    expect(host.textContent).toContain("Play");
+    expect(segment.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("retries an interrupted transcript with concrete local setup guidance", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "failed", segments: [], error: "modelMissing" });
+    apiMocks.startMeetingTranscription.mockResolvedValue({ state: "processing", segments: [], error: null });
+    await render(); await click("Transcript");
+    expect(host.textContent).toContain("ggml-base.bin speech model is missing");
+    expect(host.querySelector('a[href*="INSTALLATION.md#local-transcripts-optional"]')).toBeTruthy();
+    await click("Try again");
+    expect(apiMocks.startMeetingTranscription).toHaveBeenCalledWith("local-1");
+    expect(host.textContent).toContain("Creating transcript");
+  });
+
+  it("starts ordinary playback at zero without waiting for a synthetic seeked event", async () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    await render(); await click("Play");
+    const player = host.querySelector("audio")!;
+    await act(async () => player.dispatchEvent(new Event("loadedmetadata")));
+    expect(play).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a busy transcription unstarted and offers a localized retry", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "notStarted", segments: [], error: null });
+    apiMocks.startMeetingTranscription.mockResolvedValue({ state: "notStarted", segments: [], error: "transcriptionBusy" });
+    await render(); await click("Transcript"); await click("Create transcript");
+    expect(host.textContent).toContain("Another recording is being transcribed");
+    expect(host.textContent).toContain("Transcript: not created");
+    expect(button("Try again")).toBeTruthy();
+  });
+
+  it("polls only an expanded processing transcript and reconciles it when reopened", async () => {
+    vi.useFakeTimers();
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "processing", segments: [], error: null });
+    await render(); await click("Transcript");
+    expect(apiMocks.getMeetingTranscript).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(apiMocks.getMeetingTranscript).toHaveBeenCalledTimes(2);
+    await click("Transcript");
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(apiMocks.getMeetingTranscript).toHaveBeenCalledTimes(2);
+    await click("Transcript");
+    expect(apiMocks.getMeetingTranscript).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
   });
 });

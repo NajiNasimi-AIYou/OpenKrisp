@@ -20,6 +20,8 @@
     "allow-start-meeting-recording",
     "allow-stop-meeting-recording",
     "allow-list-meeting-recordings",
+    "allow-start-meeting-transcription",
+    "allow-get-meeting-transcript",
     "allow-delete-meeting-recording",
     "allow-meeting-playback-source",
     "allow-get-engine-snapshot",

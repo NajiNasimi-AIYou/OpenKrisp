@@ -162,6 +162,107 @@ workflow supplies its validated version and selects the native package format.
 The builder preserves the app's full version and adapts package metadata for
 Debian/RPM prerelease ordering. See [Releasing](RELEASING.md) for the complete process.
 
+## Local transcripts (optional)
+
+Transcription is a manual, local action. It needs a separately installed
+[`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) `whisper-cli` command
+and the standard multilingual GGML base model; neither is bundled with
+OpenKrisp. After setup, select **Transcript** then **Create transcript** in a
+saved recording's row. The row identifies its captured source as **You**,
+**Remote**, or both. Select a timestamped transcript segment to play only that
+passage. Transcription is opt-in per recording and is offline once setup has
+completed.
+
+OpenKrisp's default model location is:
+
+```
+<Tauri app_local_data_dir for app.openkrisp.desktop>/models/ggml-base.bin
+```
+
+The concrete path is
+`~/Library/Application Support/app.openkrisp.desktop/models/ggml-base.bin` on
+macOS and
+`${XDG_DATA_HOME:-$HOME/.local/share}/app.openkrisp.desktop/models/ggml-base.bin`
+on Linux. The download is about 142 MiB; allow a little extra free space while
+it is in progress.
+
+### Install `whisper-cli`
+
+On macOS, [Homebrew's `whisper.cpp`
+formula](https://formulae.brew.sh/formula/whisper.cpp) installs `whisper-cli`:
+
+```sh
+brew install whisper.cpp
+```
+
+On Linux, the following Debian/Ubuntu example follows the upstream [CMake
+build instructions](https://github.com/ggml-org/whisper.cpp#quick-start). It
+builds static project libraries, so the installed `/usr/local/bin/whisper-cli`
+does not depend on separately installed `whisper.cpp` shared libraries. Use
+equivalent build packages for another distribution.
+
+```sh
+sudo apt install build-essential cmake git
+git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git
+cmake -S whisper.cpp -B whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake --build whisper.cpp/build -j
+sudo cmake --install whisper.cpp/build
+```
+
+OpenKrisp searches only `/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`
+for a native `whisper-cli`. Confirm the command can start with `whisper-cli -h`.
+
+### Download and verify the model
+
+The commands below download the model from upstream's
+[`ggerganov/whisper.cpp`](https://huggingface.co/ggerganov/whisper.cpp)
+repository, verify it before it can be used by the app, and then atomically put
+it at the default path. The URL is pinned to verified upstream revision
+`5359861c739e955e79d9a303bcbc70fb988958b1`; expected SHA-256:
+`60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe`.
+
+**macOS**
+
+```sh
+MODEL_DIR="$HOME/Library/Application Support/app.openkrisp.desktop/models"
+MODEL="$MODEL_DIR/ggml-base.bin"
+URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin"
+mkdir -p "$MODEL_DIR"
+curl --fail --location --proto '=https' --tlsv1.2 --output "$MODEL.tmp" "$URL"
+echo "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe  $MODEL.tmp" | shasum -a 256 -c - && mv "$MODEL.tmp" "$MODEL"
+```
+
+**Linux**
+
+```sh
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+MODEL_DIR="$DATA_HOME/app.openkrisp.desktop/models"
+MODEL="$MODEL_DIR/ggml-base.bin"
+URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin"
+mkdir -p "$MODEL_DIR"
+curl --fail --location --proto '=https' --tlsv1.2 --output "$MODEL.tmp" "$URL"
+echo "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe  $MODEL.tmp" | sha256sum -c - && mv "$MODEL.tmp" "$MODEL"
+```
+
+### Optional absolute-path overrides
+
+Set `OPENKRISP_WHISPER_CLI` and/or `OPENKRISP_WHISPER_MODEL` to an **absolute
+path** before starting OpenKrisp if either file is elsewhere. The variables must
+be visible to the OpenKrisp app process, not only to a terminal opened after the
+app is already running. Quit the app first. For macOS, this directly launches
+the bundle executable used in CI:
+
+```sh
+OPENKRISP_WHISPER_CLI=/absolute/path/to/whisper-cli \
+OPENKRISP_WHISPER_MODEL=/absolute/path/to/ggml-base.bin \
+/Applications/OpenKrisp.app/Contents/MacOS/openkrisp-desktop
+```
+
+For an installed Linux package, use `/usr/bin/openkrisp-desktop` in that final
+line. Otherwise make the variables part of the desktop-launch environment. The
+overrides are optional when the native CLI location and default model path are
+used.
+
 ## Verification and remaining acceptance
 
 Automated checks cover corrupted download rejection, fresh/upgrade/repaired driver selection,

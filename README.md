@@ -83,6 +83,18 @@ reopening the app does not start audio automatically.
   window or quitting saves an active recording before OpenKrisp exits; switching
   to your call app does not stop it.
 
+## Local transcripts (optional)
+
+Transcription is a manual, local action: OpenKrisp never sends a recording to a
+service and does not create a transcript automatically. It uses a separately
+installed [`whisper.cpp`](https://github.com/ggml-org/whisper.cpp) command-line
+tool and its standard multilingual GGML base model. After the [one-time
+setup](docs/INSTALLATION.md#local-transcripts-optional), stop a recording, find
+its row in the saved-recordings list, select
+**Transcript**, then select **Create transcript**. The row retains its source
+label (**You**, **Remote**, or both). Once ready, select a timestamped segment
+to play only that passage. Transcript creation is opt-in for each recording.
+
 ## Need help?
 
 Open **Help** in OpenKrisp for connection instructions and **Refresh devices**.

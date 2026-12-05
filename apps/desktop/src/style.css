@@ -170,7 +170,7 @@ li strong { color: var(--text); }
 .meeting-history h3 { margin: 0 0 8px; font-size: 13px; }
 .meeting-history > p { font-size: 12px; }
 .meeting-history ul { display: grid; gap: 0; padding: 0; margin: 0; list-style: none; }
-.meeting-item { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 0; margin: 0; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
+.meeting-item { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; padding: 10px 0; margin: 0; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
 .meeting-item:first-child { border-top: 0; }
 .meeting-item > div:first-child { display: flex; min-width: 0; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .meeting-item strong { color: var(--text); font-size: 12px; font-weight: 600; }
@@ -181,6 +181,15 @@ li strong { color: var(--text); }
 .meeting-item-actions .text-button { padding: 4px 0; }
 .meeting-confirm { max-width: 26ch; color: var(--muted); font-size: 11px; line-height: 1.35; }
 .meeting-recording audio { width: 100%; height: 34px; margin-top: 8px; }
+.meeting-transcript { display: grid; flex: 0 0 100%; gap: 9px; width: 100%; padding: 12px 0 2px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
+.meeting-transcript > p { margin: 0; color: var(--muted); font-size: 12px; }
+.meeting-transcript > button { justify-self: start; min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.meeting-transcript-segments { display: grid; gap: 5px; }
+.meeting-transcript-segment { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 8px; width: 100%; padding: 8px 9px; color: var(--text); text-align: left; border-color: var(--control-border); background: var(--background); }
+.meeting-transcript-segment:hover:not(:disabled), .meeting-transcript-segment.is-active { border-color: var(--accent); background: var(--accent-soft); }
+.meeting-transcript-segment span:first-child { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.meeting-transcript-segment span:last-child { min-width: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.4; }
+.meeting-transcript-refresh { justify-self: start; }
 .meeting-recording-help { margin-top: 0; margin-bottom: 20px; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
 .app-shell:has(> .meeting-recording.is-active) { display: flex; flex-direction: column; }
 .app-shell:has(> .meeting-recording.is-active) > .app-header { order: -2; flex-shrink: 0; }
@@ -260,8 +269,9 @@ code { overflow-wrap: anywhere; color: var(--accent); }
   .help-action > button { justify-self: start; }
   .meeting-recording { padding: 16px; }
   .meeting-recording.is-active { padding: 9px 0; }
-  .meeting-item { align-items: flex-start; flex-direction: column; }
-  .meeting-item-actions { width: 100%; }
+  .meeting-item { align-items: stretch; flex-direction: column; }
+  .meeting-item-details, .meeting-item-actions, .meeting-transcript { flex: none; width: 100%; max-width: 100%; min-width: 0; }
+  .meeting-transcript-segment { grid-template-columns: 1fr; gap: 3px; }
 }
 @media (max-width: 360px) {
   .app-shell { padding-inline: 16px; }

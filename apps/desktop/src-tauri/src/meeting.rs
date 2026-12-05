@@ -3,6 +3,8 @@
 #[cfg(any(target_os = "linux", test))]
 mod playback;
 mod storage;
+mod transcript_jobs;
+mod transcription;
 
 #[cfg(test)]
 mod end_to_end;
@@ -25,6 +27,8 @@ use serde::Serialize;
 
 pub(crate) use storage::MeetingSummary;
 use storage::{MeetingWriter, Store};
+use transcript_jobs::TranscriptJobs;
+pub(crate) use transcript_jobs::{MeetingTranscript, TranscriptStartError};
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -126,6 +130,7 @@ impl StopSignal {
 #[derive(Clone)]
 pub(crate) struct MeetingService {
     store: Store,
+    transcripts: TranscriptJobs,
     sources: RecordingSources,
     session: Arc<Mutex<SharedSession>>,
     lifecycle: Arc<Mutex<()>>,
@@ -145,6 +150,7 @@ impl MeetingService {
         let _ = store.recover();
         Ok(Self {
             store,
+            transcripts: TranscriptJobs::default(),
             sources,
             session: Arc::new(Mutex::new(SharedSession::default())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -307,6 +313,7 @@ impl MeetingService {
     /// the last armed blocks available and ensures a native quit never abandons an open WAV.
     pub(crate) fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.transcripts.cancel_and_join_all();
         let _lifecycle = self
             .lifecycle
             .lock()
@@ -337,6 +344,9 @@ impl MeetingService {
         if matches!(session.phase, Phase::Recording | Phase::Finalizing) {
             return Err("Stop meeting recording before installing the update.".to_owned());
         }
+        // An updater may replace the packaged transcription assets. Cancel/reap first so a
+        // whisper child cannot retain old executable/model resources across installation.
+        self.transcripts.cancel_and_join_all();
         self.update_blocked.store(true, Ordering::Release);
         Ok(())
     }
@@ -346,7 +356,36 @@ impl MeetingService {
     }
 
     pub(crate) fn list(&self) -> io::Result<Vec<MeetingSummary>> {
-        self.store.list()
+        let mut summaries = self.store.list()?;
+        for summary in &mut summaries {
+            summary.transcript_state = self
+                .transcripts
+                .state_for(&summary.id, summary.transcript_state);
+        }
+        Ok(summaries)
+    }
+
+    pub(crate) fn start_transcription(
+        &self,
+        id: &str,
+    ) -> Result<MeetingTranscript, TranscriptStartError> {
+        // Keep the initial ID validation/claim coherent with delete. The worker itself never
+        // takes this gate, so long-running inference cannot delay recorder or playback actions.
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) || self.window_closed.load(Ordering::Acquire)
+        {
+            return Err(TranscriptStartError::Other(
+                "OpenKrisp is shutting down.".to_owned(),
+            ));
+        }
+        self.transcripts.start(self.store.clone(), id)
+    }
+
+    pub(crate) fn transcript(&self, id: &str) -> io::Result<MeetingTranscript> {
+        self.transcripts.get(&self.store, id)
     }
 
     pub(crate) fn delete(&self, id: &str) -> io::Result<()> {
@@ -357,6 +396,11 @@ impl MeetingService {
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // There is one bounded worker. If it owns this entry, cancellation + join guarantees
+        // that all private source/text derivatives are gone before delete returns.
+        if self.transcripts.is_active(id) {
+            self.transcripts.cancel_and_join_all();
+        }
         self.store.delete(id)?;
         self.revoke_playback_id(id);
         Ok(())
@@ -564,8 +608,13 @@ fn elapsed_ms(start_ns: u64, now_ns: u64, phase: Phase) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use audio_engine::RecordingFixture;
-    use std::{thread, time::Duration};
+    use audio_engine::{NativeAudioTaps, RecordingFixture};
+    use std::{
+        env, fs,
+        path::PathBuf,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn stop_and_quit_publish_a_cutoff_and_reject_late_starts() {
@@ -656,5 +705,144 @@ mod tests {
             })
             .expect("restored start");
         service.shutdown();
+    }
+
+    /// Slow, real-engine acceptance coverage. It intentionally uses the public service API
+    /// rather than reaching into the job coordinator, while the fixture/model location stays
+    /// outside the repository and is supplied explicitly by the test environment.
+    #[test]
+    #[ignore = "requires OPENKRISP_TRANSCRIPTION_SMOKE_DIR and local whisper-cli"]
+    fn service_transcript_persists_then_deletes_real_two_track_fixture() {
+        let fixture = PathBuf::from(
+            env::var_os("OPENKRISP_TRANSCRIPTION_SMOKE_DIR")
+                .expect("set fixture directory for real transcription acceptance"),
+        );
+        let you_fixture = fixture.join("you.wav");
+        let remote_fixture = fixture.join("remote.wav");
+        let original_you = fs::read(&you_fixture).expect("read source you fixture");
+        let original_remote = fs::read(&remote_fixture).expect("read source remote fixture");
+
+        let temporary = tempfile::tempdir().expect("private acceptance directory");
+        let model_dir = temporary.path().join("models");
+        fs::create_dir(&model_dir).expect("create private model directory");
+        fs::hard_link(
+            fixture.join("ggml-base.bin"),
+            model_dir.join("ggml-base.bin"),
+        )
+        .expect("link local base model without copying it");
+        let service = MeetingService::new(
+            temporary.path().join("meetings"),
+            NativeAudioTaps::default().recording_sources(),
+        )
+        .expect("service starts");
+
+        let (you, remote) = (fixture_pcm(&original_you), fixture_pcm(&original_remote));
+        let frames = you.len().min(remote.len());
+        assert!(frames > 48_000, "fixture has meaningful audio");
+        let mut writer = service
+            .store
+            .begin([true, true])
+            .expect("seed private meeting");
+        let id = writer.id().to_owned();
+        let frames = (0..frames)
+            .map(|index| [you[index], remote[index]])
+            .collect::<Vec<_>>();
+        writer
+            .append(&frames)
+            .expect("seed synchronized source tracks");
+        writer
+            .finish(Vec::new(), 0, false)
+            .expect("finalize fixture meeting");
+
+        assert_eq!(
+            service
+                .transcript(&id)
+                .expect("legacy no-file response")
+                .state,
+            storage::TranscriptState::NotStarted
+        );
+        assert_eq!(
+            service
+                .start_transcription(&id)
+                .expect("start transcript")
+                .state,
+            storage::TranscriptState::Processing
+        );
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let ready = loop {
+            let transcript = service.transcript(&id).expect("poll transcript");
+            if transcript.state == storage::TranscriptState::Ready {
+                break transcript;
+            }
+            assert_ne!(
+                transcript.state,
+                storage::TranscriptState::Failed,
+                "real transcription failed: {:?}",
+                transcript.error
+            );
+            assert!(Instant::now() < deadline, "real transcription timed out");
+            thread::sleep(Duration::from_millis(100));
+        };
+        eprintln!("real service transcript segments: {:?}", ready.segments);
+        assert!(
+            ready
+                .segments
+                .iter()
+                .all(|segment| segment.end_ms >= segment.start_ms)
+        );
+        assert!(ready.segments.iter().any(|segment| segment.start_ms > 0));
+        let you_text = ready
+            .segments
+            .iter()
+            .filter(|segment| segment.source == transcription::Source::You)
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let remote_text = ready
+            .segments
+            .iter()
+            .filter(|segment| segment.source == transcription::Source::Remote)
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(!you_text.is_empty() && !remote_text.is_empty());
+        assert_ne!(you_text, remote_text, "source tracks retain distinct text");
+
+        drop(service);
+        let reopened = MeetingService::new(
+            temporary.path().join("meetings"),
+            NativeAudioTaps::default().recording_sources(),
+        )
+        .expect("reopen service");
+        assert_eq!(
+            reopened
+                .transcript(&id)
+                .expect("persisted transcript")
+                .state,
+            storage::TranscriptState::Ready
+        );
+        reopened
+            .delete(&id)
+            .expect("delete transcript and recording");
+        assert!(reopened.transcript(&id).is_err());
+        assert_eq!(
+            fs::read(you_fixture).expect("reread source fixture"),
+            original_you
+        );
+        assert_eq!(
+            fs::read(remote_fixture).expect("reread source fixture"),
+            original_remote
+        );
+    }
+
+    fn fixture_pcm(wav: &[u8]) -> Vec<i16> {
+        assert!(wav.len() >= 44 && &wav[..4] == b"RIFF" && &wav[8..12] == b"WAVE");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 48_000);
+        wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| i16::from_le_bytes(*sample))
+            .collect()
     }
 }

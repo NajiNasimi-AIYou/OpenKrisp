@@ -1,5 +1,6 @@
 use audio_engine::{EngineCommand, MicTestAction, MicTestStatus};
 use audio_protocol::{DenoiseSettings, DeviceInventory, EngineSnapshot, RouteId};
+use serde::Serialize;
 use tauri::State;
 
 use crate::{
@@ -9,6 +10,36 @@ use crate::{
     settings_writer::{SaveSettingsRequest, SettingsSnapshot},
     state::AppState,
 };
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TranscriptCommandError {
+    code: &'static str,
+    message: String,
+}
+
+impl TranscriptCommandError {
+    fn busy() -> Self {
+        Self {
+            code: "transcriptionBusy",
+            message: "Another meeting transcript is already processing.".to_owned(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            code: "invalid_configuration",
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: "internal",
+            message: message.into(),
+        }
+    }
+}
 
 #[tauri::command]
 pub fn get_meeting_recording_status(state: State<'_, AppState>) -> MeetingStatus {
@@ -42,6 +73,39 @@ pub async fn list_meeting_recordings(
         .await
         .map_err(|error| ApiError::internal(format!("Recording task failed: {error}")))?
         .map_err(|error| ApiError::internal(format!("Could not load local recordings: {error}")))
+}
+
+#[tauri::command]
+pub async fn start_meeting_transcription(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::meeting::MeetingTranscript, TranscriptCommandError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.start_transcription(&id))
+        .await
+        .map_err(|error| {
+            TranscriptCommandError::internal(format!("Transcript task failed: {error}"))
+        })?
+        .map_err(|error| match error {
+            crate::meeting::TranscriptStartError::Busy => TranscriptCommandError::busy(),
+            crate::meeting::TranscriptStartError::Other(message) => {
+                TranscriptCommandError::invalid(message)
+            }
+        })
+}
+
+#[tauri::command]
+pub async fn get_meeting_transcript(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::meeting::MeetingTranscript, ApiError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.transcript(&id))
+        .await
+        .map_err(|error| ApiError::internal(format!("Transcript task failed: {error}")))?
+        .map_err(|error| {
+            ApiError::invalid_configuration(format!("Transcript is unavailable: {error}"))
+        })
 }
 
 #[tauri::command]
@@ -171,4 +235,15 @@ pub fn save_settings(
 
 fn parse_route_id(value: String) -> Result<RouteId, ApiError> {
     RouteId::new(value).map_err(|_| ApiError::invalid_configuration("Route identifier is invalid."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcription_busy_uses_the_stable_renderer_code() {
+        let value = serde_json::to_value(TranscriptCommandError::busy()).expect("serialize error");
+        assert_eq!(value["code"], "transcriptionBusy");
+    }
 }
