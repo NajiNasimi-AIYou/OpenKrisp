@@ -618,7 +618,7 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         .map(|permission| permission.as_str().expect("permission is a string"))
         .collect::<Vec<_>>();
 
-    assert_eq!(permissions.len(), 15);
+    assert_eq!(permissions.len(), 24);
     assert!(permissions.contains(&"core:event:allow-listen"));
     assert!(permissions.contains(&"core:event:allow-unlisten"));
     assert!(!permissions.iter().any(|permission| {
@@ -635,6 +635,15 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         "stop-route",
         "update-route-settings",
         "set-route-bypass",
+        "start-mic-test",
+        "get-mic-test-status",
+        "control-mic-test",
+        "get-meeting-recording-status",
+        "start-meeting-recording",
+        "stop-meeting-recording",
+        "list-meeting-recordings",
+        "delete-meeting-recording",
+        "meeting-playback-path",
         "get-engine-snapshot",
         "get-settings",
         "save-settings",

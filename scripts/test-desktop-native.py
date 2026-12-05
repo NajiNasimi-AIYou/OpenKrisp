@@ -25,6 +25,9 @@ def main():
             if mode == "fixture":
                 required.add("hidden_routes_preserved")
                 required.add("fixture_mic_test_reaches_error_without_capture")
+                required.add("fixture_meeting_recording_started_with_synthetic_audio")
+                required.add("close_saves_meeting_recording")
+                required.add("webview_audio_playback_seek_and_delete")
             if result.returncode or not report.get("passed") or not required <= set(report["evidence"]):
                 raise RuntimeError(f"native {mode} failed: {report}; {result.stderr}")
             (args.output / f"{mode}.json").write_text(json.dumps(report, indent=2) + "\n")

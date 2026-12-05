@@ -1,9 +1,12 @@
 //! Opt-in native test build. No fixture commands, state, or switches exist in default builds.
 use crate::{
     config_store::ConfigStore,
+    meeting::MeetingService,
     state::{AppState, EngineControl},
 };
-use audio_engine::{EngineCommand, EngineError, MicTestPhase};
+use audio_engine::{
+    EngineCommand, EngineError, MicTestPhase, RecordingFixture, RecordingFixtureWriter,
+};
 use audio_protocol::{DenoiseSettings, EngineSnapshot, PipelineState, RouteSnapshot};
 use std::{
     path::{Path, PathBuf},
@@ -35,11 +38,16 @@ fn options() -> Option<(bool, PathBuf)> {
 pub(crate) fn settings_path() -> Option<PathBuf> {
     options().map(|(_, directory)| directory.join("settings.json"))
 }
+/// Smoke sessions must never discover or recover the user's recording library.
+pub(crate) fn meeting_root() -> Option<PathBuf> {
+    options().map(|(_, directory)| directory.join("meetings"))
+}
 #[derive(Default)]
 struct SmokeState {
     pages: AtomicUsize,
     failed: AtomicBool,
     evidence: Mutex<Vec<&'static str>>,
+    recording_writers: Mutex<Option<[RecordingFixtureWriter; 2]>>,
 }
 struct FixtureEngine(Mutex<EngineSnapshot>);
 impl EngineControl for FixtureEngine {
@@ -83,9 +91,18 @@ pub(crate) fn validate_resource<R: Runtime>(
 }
 pub(crate) fn install_fixture_state<R: Runtime>(app: &App<R>, path: &Path) -> bool {
     if options().is_some_and(|(fixture, _)| fixture) {
-        app.manage(AppState::for_test(
+        let (taps, writers) = RecordingFixture::pair([48_000, 44_100], [1, 1])
+            .expect("smoke recording fixture routes");
+        let meeting = MeetingService::new(
+            meeting_root().expect("smoke meeting root"),
+            taps.recording_sources(),
+        )
+        .expect("smoke recording store");
+        *app.state::<SmokeState>().recording_writers.lock().unwrap() = Some(writers);
+        app.manage(AppState::for_test_with_meeting(
             Arc::new(FixtureEngine(Mutex::new(EngineSnapshot::default()))),
             ConfigStore::open(path.to_owned()),
+            meeting,
         ));
         true
     } else {
@@ -123,6 +140,14 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
         r#"(async () => {{
         const invoke = window.__TAURI_INTERNALS__.invoke;
         {starts}
+        const micTest = await invoke('get_mic_test_status');
+        if (!micTest || !micTest.phase) throw Error('mic test IPC unavailable');
+        let meeting = await invoke('get_meeting_recording_status');
+        if (!meeting || typeof meeting.youAvailable !== 'boolean') throw Error('meeting IPC unavailable');
+        if ({fixture} && {page} === 0) {{
+            meeting = await invoke('start_meeting_recording', {{you:true, remote:true}});
+            if (meeting.phase !== 'recording') throw Error('meeting did not start');
+        }}
         const snapshot = await invoke('get_engine_snapshot');
         if ({fixture} && snapshot.routes.filter(r => r.state === 'running').length !== 2) throw Error('routes not preserved');
         window.dispatchEvent(new Event('focus'));
@@ -139,6 +164,43 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
         const settings = await invoke('get_settings');
         settings.settings.microphone.inputId = 'smoke:input';
         await invoke('save_settings', {{request:{{settings:settings.settings, revision:{revision}, replaceUnreadable:false}}}});
+        if ({fixture} && {page} > 0) try {{
+            const historyDeadline = Date.now() + 10000;
+            while (!document.querySelector('.meeting-item')) {{
+                if (Date.now() > historyDeadline) throw Error('finalized meeting missing after reload');
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            const item = document.querySelector('.meeting-item');
+            const play = item.querySelector('.meeting-item-actions button.secondary');
+            play.click();
+            const audio = document.querySelector('.meeting-recording audio');
+            audio.muted = true;
+            while (!(audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0)) {{
+                if (Date.now() > historyDeadline) throw Error('native playback audio did not load');
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            audio.currentTime = Math.min(audio.duration / 2, 0.02);
+            await new Promise(resolve => setTimeout(resolve, 50));
+            if (!(audio.currentTime > 0)) throw Error('native playback audio did not seek');
+            const remove = item.querySelector('.meeting-item-actions button.text-button');
+            remove.click();
+            while (!item.querySelector('.meeting-confirm')) {{
+                if (Date.now() > historyDeadline) throw Error('meeting delete confirmation did not render');
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            item.querySelector('.meeting-confirm + button').click();
+            while (document.querySelector('.meeting-item')) {{
+                if (Date.now() > historyDeadline) throw Error('meeting was not deleted');
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            const passed = await invoke('get_settings');
+            passed.settings.microphone.inputId = 'smoke-playback-ok';
+            await invoke('save_settings', {{request:{{settings:passed.settings, revision:3, replaceUnreadable:false}}}});
+        }} catch (error) {{
+            const failed = await invoke('get_settings');
+            failed.settings.microphone.inputId = `smoke-playback-failed:${{String(error).slice(0, 120)}}`;
+            await invoke('save_settings', {{request:{{settings:failed.settings, revision:3, replaceUnreadable:false}}}});
+        }}
     }})();"#
     );
     webview
@@ -177,8 +239,16 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision == 1);
             record(&app, "native_webview_ipc");
+            record(&app, "native_webview_mic_test_status_ipc");
+            record(&app, "native_webview_meeting_status_ipc");
             record(&app, "frontend_renders_native_state");
             if fixture {
+                wait_until(|| meeting_phase(&app) == "recording");
+                feed_recording_fixture(&app);
+                record(
+                    &app,
+                    "fixture_meeting_recording_started_with_synthetic_audio",
+                );
                 // An empty device identifier is rejected before CPAL enumerates or opens a
                 // device. This establishes a non-idle private session without recording from
                 // hardware, so the close handler's discard is observable end-to-end.
@@ -198,6 +268,23 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
             });
             wait_until(|| !window.is_visible().unwrap());
             record(&app, "close_hides_window");
+            if fixture {
+                wait_until(|| meeting_phase(&app) == "idle");
+                let recordings = app.state::<AppState>().meeting.list().unwrap();
+                assert_eq!(recordings.len(), 1);
+                let playback = app
+                    .state::<AppState>()
+                    .meeting
+                    .playback_path(&recordings[0].id)
+                    .expect("fixture playback is validated before webview access");
+                // The packaged smoke library is deliberately a temporary directory, not the
+                // production $APPLOCALDATA scope. Allow only this validated, finalized file so
+                // the real WebView asset protocol can load it; desktop-smoke is opt-in.
+                app.asset_protocol_scope()
+                    .allow_file(&playback)
+                    .expect("fixture playback is in the smoke-only asset scope");
+                record(&app, "close_saves_meeting_recording");
+            }
             assert_eq!(
                 app.state::<AppState>().mic_test.status().phase,
                 MicTestPhase::Idle,
@@ -228,6 +315,13 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
             });
             wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision == 2);
             record(&app, "reload_reconciles_native_state");
+            if fixture {
+                wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision == 3);
+                let settings = app.state::<AppState>().settings_writer.snapshot();
+                assert_eq!(settings.settings.microphone.input_id, "smoke-playback-ok");
+                assert!(app.state::<AppState>().meeting.list().unwrap().is_empty());
+                record(&app, "webview_audio_playback_seek_and_delete");
+            }
             on_main(&app, |app| crate::tray::dispatch_menu(app, "quit"));
         }));
         if result.is_err() {
@@ -238,6 +332,44 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
         }
     });
 }
+
+fn feed_recording_fixture<R: Runtime>(app: &AppHandle<R>) {
+    let smoke = app.state::<SmokeState>();
+    let mut writers = smoke.recording_writers.lock().unwrap();
+    let writers = writers.as_mut().expect("fixture writers remain available");
+    for step in 0..64 {
+        let now = audio_engine::NativeAudioTaps::default()
+            .recording_sources()
+            .now_ns();
+        // The fixture samples are post-processing synthetic audio, never microphone input.
+        let you = tone(440.0, 48_000, step * 240, 240);
+        let remote = tone(880.0, 44_100, step * 221, 221);
+        writers[0].submit(&you, now, now).expect("smoke you submit");
+        writers[1]
+            .submit(&remote, now, now)
+            .expect("smoke remote submit");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn meeting_phase<R: Runtime>(app: &AppHandle<R>) -> String {
+    serde_json::to_value(app.state::<AppState>().meeting.status())
+        .expect("meeting status serializes")
+        .get("phase")
+        .and_then(serde_json::Value::as_str)
+        .expect("meeting status phase")
+        .to_owned()
+}
+
+fn tone(frequency: f64, rate: u32, first: usize, frames: usize) -> Vec<f32> {
+    (0..frames)
+        .map(|offset| {
+            (0.5 * (2.0 * std::f64::consts::PI * frequency * (first + offset) as f64
+                / f64::from(rate))
+            .sin()) as f32
+        })
+        .collect()
+}
 pub(crate) fn after_shutdown<R: Runtime>(app: &AppHandle<R>) {
     let Some((fixture, directory)) = options() else {
         return;
@@ -245,8 +377,11 @@ pub(crate) fn after_shutdown<R: Runtime>(app: &AppHandle<R>) {
     let state = app.state::<AppState>();
     let settings = state.settings_writer.snapshot();
     assert!(state.shutdown_finished.load(Ordering::Acquire));
-    let passed =
-        settings.saved_revision == 2 && !app.state::<SmokeState>().failed.load(Ordering::Acquire);
+    // Fixture mode performs a third settings write solely to return the asynchronous WebView
+    // playback/delete result to the native harness; ordinary startup smoke still ends at two.
+    let expected_revision = if fixture { 3 } else { 2 };
+    let passed = settings.saved_revision == expected_revision
+        && !app.state::<SmokeState>().failed.load(Ordering::Acquire);
     record(app, "quit_flushes_settings_and_finishes_shutdown");
     let report = serde_json::json!({"passed":passed,"fixture":fixture,"evidence":*app.state::<SmokeState>().evidence.lock().unwrap(),"savedRevision":settings.saved_revision,"shutdownFinished":true});
     std::fs::write(

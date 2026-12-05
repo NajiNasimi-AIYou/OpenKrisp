@@ -8,6 +8,7 @@ mod control_plane_harness;
 mod dto;
 mod events;
 mod language;
+mod meeting;
 mod settings_writer;
 #[cfg(feature = "desktop-smoke")]
 mod smoke;
@@ -36,6 +37,12 @@ fn with_invoke_handler<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::
         commands::start_mic_test,
         commands::get_mic_test_status,
         commands::control_mic_test,
+        commands::get_meeting_recording_status,
+        commands::start_meeting_recording,
+        commands::stop_meeting_recording,
+        commands::list_meeting_recordings,
+        commands::delete_meeting_recording,
+        commands::meeting_playback_path,
         commands::get_engine_snapshot,
         commands::get_settings,
         commands::save_settings,
@@ -68,6 +75,12 @@ pub fn run() -> tauri::Result<()> {
                 engine_config.model_path = packaged_model.clone();
             }
 
+            let meeting_root = app.path().app_local_data_dir()?.join("meetings");
+            #[cfg(feature = "desktop-smoke")]
+            let meeting_root = smoke::meeting_root().unwrap_or(meeting_root);
+            let recording_sources = engine_config.audio_taps.recording_sources();
+            let meeting = meeting::MeetingService::new(meeting_root, recording_sources)?;
+
             #[cfg(feature = "desktop-smoke")]
             {
                 smoke::validate_resource(app, &packaged_model)?;
@@ -82,7 +95,13 @@ pub fn run() -> tauri::Result<()> {
                 .take_event_receiver()
                 .ok_or("audio engine event receiver was already taken")?;
             let event_bridge = spawn_event_bridge(app.handle().clone(), event_receiver)?;
-            app.manage(AppState::new(engine, config_store, event_bridge, mic_test)?);
+            app.manage(AppState::new(
+                engine,
+                config_store,
+                event_bridge,
+                mic_test,
+                meeting,
+            )?);
             tray::install(app)?;
             updates::start_scheduler(app.handle());
             Ok(())
@@ -103,6 +122,7 @@ pub fn run() -> tauri::Result<()> {
                 api.prevent_close();
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     state.discard_mic_test();
+                    state.finalize_meeting_on_window_close();
                 }
                 let _ = window.hide();
             }

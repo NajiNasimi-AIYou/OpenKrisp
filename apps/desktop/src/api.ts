@@ -34,6 +34,36 @@ export interface MicTestStatus {
   durationMs: number;
   error: string | null;
 }
+
+export type MeetingRecordingPhase = "idle" | "recording" | "finalizing" | "error";
+
+export interface MeetingRecordingStatus {
+  phase: MeetingRecordingPhase;
+  youAvailable: boolean;
+  remoteAvailable: boolean;
+  you: boolean;
+  remote: boolean;
+  elapsedMs: number;
+  gapCount: number;
+  error: string | null;
+}
+
+export interface MeetingGap {
+  source: "you" | "remote";
+  startMs: number;
+  endMs: number;
+}
+
+export interface MeetingRecordingSummary {
+  id: string;
+  startedAtMs: number;
+  durationMs: number;
+  you: boolean;
+  remote: boolean;
+  incomplete: boolean;
+  gaps: MeetingGap[];
+  gapCount: number;
+}
 export type MicTestAction = "finish" | "play" | "pause" | "original" | "cleaned" | "discard";
 
 export interface AudioFormat {
@@ -252,6 +282,13 @@ export const api = {
     invoke<MicTestStatus>("start_mic_test", request),
   getMicTestStatus: () => invoke<MicTestStatus>("get_mic_test_status"),
   controlMicTest: (action: MicTestAction) => invoke<MicTestStatus>("control_mic_test", { action }),
+  getMeetingRecordingStatus: () => invoke<MeetingRecordingStatus>("get_meeting_recording_status"),
+  startMeetingRecording: (sources: { you: boolean; remote: boolean }) =>
+    invoke<MeetingRecordingStatus>("start_meeting_recording", sources),
+  stopMeetingRecording: () => invoke<MeetingRecordingStatus>("stop_meeting_recording"),
+  listMeetingRecordings: () => invoke<MeetingRecordingSummary[]>("list_meeting_recordings"),
+  deleteMeetingRecording: (id: string) => invoke<void>("delete_meeting_recording", { id }),
+  meetingPlaybackPath: (id: string) => invoke<string>("meeting_playback_path", { id }),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

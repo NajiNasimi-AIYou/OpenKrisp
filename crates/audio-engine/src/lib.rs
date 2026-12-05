@@ -28,7 +28,10 @@ pub use alignment::{AudioClockTracker, DuplexDelayEstimate, DuplexDelayTracker};
 pub use application::{
     ApplicationPcmError, ApplicationPcmSource, ApplicationPcmWriter, application_pcm_stream,
 };
-pub use audio_taps::NativeAudioTaps;
+pub use audio_taps::{NativeAudioTaps, RecordingLease, RecordingSources};
+#[cfg(feature = "recording-test-support")]
+pub use audio_taps::{RecordingFixture, RecordingFixtureWriter};
+mod meeting_timeline;
 pub use engine::{
     AudioEngine, AudioEngineConfig, AudioEngineHandle, AudioEngineStartError,
     DEFAULT_MODEL_RESOURCE_PATH, EngineCommand, EngineError,
@@ -37,6 +40,7 @@ pub use fake_route::{SimulatedRoute, SimulationError, SimulationReport};
 pub use headless::{
     HeadlessMonitor, HeadlessMonitorConfig, HeadlessMonitorError, HeadlessMonitorSnapshot,
 };
+pub use meeting_timeline::{MEETING_RATE, MeetingGap, MeetingTimeline};
 pub use metrics::RouteMetricsStore;
 pub use mic_test::{MicTestAction, MicTestController, MicTestPhase, MicTestStatus, MicTestVersion};
 pub use recovery::{

@@ -12,7 +12,7 @@ use audio_engine::{
 };
 use audio_protocol::{EngineSnapshot, PipelineState, RouteConfig, RouteId};
 
-use crate::{config_store::ConfigStore, settings_writer::SettingsWriter};
+use crate::{config_store::ConfigStore, meeting::MeetingService, settings_writer::SettingsWriter};
 
 #[derive(Default)]
 struct UpdateGate {
@@ -45,6 +45,7 @@ pub struct AppState {
     pub(crate) engine: Arc<dyn EngineControl>,
     pub(crate) settings_writer: SettingsWriter,
     pub(crate) mic_test: MicTestController,
+    pub(crate) meeting: MeetingService,
     pub(crate) shutdown_started: AtomicBool,
     pub(crate) shutdown_finished: AtomicBool,
     lifecycle: Mutex<Lifecycle>,
@@ -57,6 +58,7 @@ impl AppState {
         config_store: ConfigStore,
         event_bridge: JoinHandle<()>,
         mic_test: MicTestController,
+        meeting: MeetingService,
     ) -> Result<Self, std::io::Error> {
         let settings_writer = SettingsWriter::start(config_store)?;
         let handle = Arc::new(engine.handle());
@@ -65,6 +67,7 @@ impl AppState {
             engine: handle,
             settings_writer,
             mic_test,
+            meeting,
             shutdown_started: AtomicBool::new(false),
             shutdown_finished: AtomicBool::new(false),
             lifecycle: Mutex::new(Lifecycle {
@@ -74,12 +77,29 @@ impl AppState {
         })
     }
 
-    #[cfg(any(test, feature = "desktop-smoke"))]
+    #[cfg(test)]
     pub(crate) fn for_test(engine: Arc<dyn EngineControl>, config_store: ConfigStore) -> Self {
+        let meeting = MeetingService::new(
+            config_store.directory().join("meetings"),
+            audio_engine::NativeAudioTaps::default().recording_sources(),
+        )
+        .expect("private test meeting store opens");
+        Self::for_test_with_meeting(engine, config_store, meeting)
+    }
+
+    /// Fixture/smoke callers supply a service wired to their temporary storage and synthetic
+    /// recording routes. Ordinary control-plane tests keep using `for_test` above.
+    #[cfg(any(test, feature = "desktop-smoke"))]
+    pub(crate) fn for_test_with_meeting(
+        engine: Arc<dyn EngineControl>,
+        config_store: ConfigStore,
+        meeting: MeetingService,
+    ) -> Self {
         Self {
             update_gate: Mutex::default(),
             settings_writer: SettingsWriter::start(config_store).expect("settings writer starts"),
             mic_test: MicTestController::new(std::path::PathBuf::new()),
+            meeting,
             shutdown_started: AtomicBool::new(false),
             shutdown_finished: AtomicBool::new(false),
             engine,
@@ -144,6 +164,9 @@ impl AppState {
                 "Turn off both audio routes before installing the update.",
             ));
         }
+        self.meeting
+            .block_for_update()
+            .map_err(crate::api_error::ApiError::invalid_configuration)?;
         gate.installing = true;
         Ok(())
     }
@@ -153,6 +176,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .installing = false;
+        self.meeting.unblock_after_update();
     }
 
     pub(crate) fn try_begin_shutdown(&self) -> bool {
@@ -169,8 +193,17 @@ impl AppState {
         let _ = self.mic_test.control(MicTestAction::Discard);
     }
 
+    /// Window close saves a current meeting asynchronously. The worker owns its disk I/O, so
+    /// the close event stays on the native UI thread only long enough to request the cutoff.
+    pub(crate) fn finalize_meeting_on_window_close(&self) {
+        let _ = self.meeting.stop();
+    }
+
     /// Idempotently stops active routes, joins the supervisor, then joins the event bridge.
     pub fn shutdown(&self) -> Result<(), EngineError> {
+        // Ask the independent writer to cut off and finalize before route/engine teardown. It
+        // owns all disk I/O, so this control thread never retains state locks while it writes.
+        self.meeting.shutdown();
         self.mic_test.shutdown();
         self.settings_writer.close();
         let mut lifecycle = match self.lifecycle.lock() {

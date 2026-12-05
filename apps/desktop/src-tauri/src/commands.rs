@@ -5,9 +5,75 @@ use tauri::State;
 use crate::{
     api_error::ApiError,
     dto::{RouteAcceptedDto, SetRouteBypassRequest, StartRouteRequest, UpdateRouteSettingsRequest},
+    meeting::{MeetingStatus, StartRequest},
     settings_writer::{SaveSettingsRequest, SettingsSnapshot},
     state::AppState,
 };
+
+#[tauri::command]
+pub fn get_meeting_recording_status(state: State<'_, AppState>) -> MeetingStatus {
+    state.meeting.status()
+}
+
+#[tauri::command]
+pub async fn start_meeting_recording(
+    you: bool,
+    remote: bool,
+    state: State<'_, AppState>,
+) -> Result<MeetingStatus, ApiError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.start(StartRequest { you, remote }))
+        .await
+        .map_err(|error| ApiError::internal(format!("Recording task failed: {error}")))?
+        .map_err(ApiError::invalid_configuration)
+}
+
+#[tauri::command]
+pub fn stop_meeting_recording(state: State<'_, AppState>) -> MeetingStatus {
+    state.meeting.stop()
+}
+
+#[tauri::command]
+pub async fn list_meeting_recordings(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::meeting::MeetingSummary>, ApiError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.list())
+        .await
+        .map_err(|error| ApiError::internal(format!("Recording task failed: {error}")))?
+        .map_err(|error| ApiError::internal(format!("Could not load local recordings: {error}")))
+}
+
+#[tauri::command]
+pub async fn delete_meeting_recording(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), ApiError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.delete(&id))
+        .await
+        .map_err(|error| ApiError::internal(format!("Recording task failed: {error}")))?
+        .map_err(|error| {
+            ApiError::invalid_configuration(format!("Could not delete recording: {error}"))
+        })
+}
+
+#[tauri::command]
+pub async fn meeting_playback_path(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<String, ApiError> {
+    let meeting = state.meeting.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || meeting.playback_path(&id))
+        .await
+        .map_err(|error| ApiError::internal(format!("Recording task failed: {error}")))?
+        .map_err(|error| {
+            ApiError::invalid_configuration(format!("Recording is unavailable: {error}"))
+        })?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| ApiError::internal("Validated recording path is not valid Unicode."))
+}
 
 #[tauri::command]
 pub fn list_audio_devices(state: State<'_, AppState>) -> Result<DeviceInventory, ApiError> {

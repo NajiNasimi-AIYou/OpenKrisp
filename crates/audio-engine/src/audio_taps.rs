@@ -1,4 +1,7 @@
-use audio_cpal::{AudioTapControl, AudioTapReader, StreamDirection};
+use audio_cpal::{
+    AudioTapControl, AudioTapReader, MonotonicClock, RecordingTapControl, RecordingTapReader,
+    StreamDirection, TimedAudioBlock,
+};
 use audio_protocol::RouteId;
 use std::sync::{Arc, Mutex};
 
@@ -9,6 +12,8 @@ struct TapSlot {
     render: Option<AudioTapReader>,
     capture_control: Option<AudioTapControl>,
     render_control: Option<AudioTapControl>,
+    recording: Option<RecordingTapReader>,
+    recording_control: Option<RecordingTapControl>,
 }
 impl TapSlot {
     fn close(&self) {
@@ -18,6 +23,120 @@ impl TapSlot {
         {
             control.close();
         }
+        if let Some(control) = &self.recording_control {
+            // This only stops recorder copies; it never closes the live/AEC tap.
+            control.force_disarm();
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordingSession {
+    active: bool,
+    selected: [bool; 2],
+    generation: u64,
+    start_ns: u64,
+}
+
+/// A cloneable readiness view for the two post-processing render routes: You, Remote.
+#[derive(Clone, Default, Debug)]
+pub struct RecordingSources {
+    taps: NativeAudioTaps,
+}
+
+/// An armed recording lease. Drop is the stop path, including append/finalizer failures.
+pub struct RecordingLease {
+    taps: NativeAudioTaps,
+    generation: u64,
+    start_ns: u64,
+}
+impl RecordingLease {
+    pub fn start_ns(&self) -> u64 {
+        self.start_ns
+    }
+    pub fn read(&mut self, source: usize) -> Option<TimedAudioBlock> {
+        if source >= 2 || !self.is_current_source(source) {
+            return None;
+        }
+        let mut slots = self.taps.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[source];
+        let reader = slot.recording.as_mut()?;
+        reader.read(self.generation)
+    }
+    fn is_current_source(&self, source: usize) -> bool {
+        let state = self
+            .taps
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.active && state.generation == self.generation && state.selected[source]
+    }
+}
+impl Drop for RecordingLease {
+    fn drop(&mut self) {
+        let mut state = self
+            .taps
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !state.active || state.generation != self.generation {
+            return;
+        }
+        state.active = false;
+        let mut slots = self.taps.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots.iter_mut() {
+            if let Some(control) = &slot.recording_control {
+                control.disarm(self.generation);
+            }
+            if let Some(reader) = &mut slot.recording {
+                reader.clear();
+            }
+        }
+    }
+}
+impl RecordingSources {
+    pub fn available(&self) -> [bool; 2] {
+        self.taps.recording_available()
+    }
+    pub fn now_ns(&self) -> u64 {
+        MonotonicClock::default().now_ns()
+    }
+    pub fn begin(&self, selected: [bool; 2]) -> Result<RecordingLease, String> {
+        if !selected.into_iter().any(|selected| selected) {
+            return Err("select at least one recording source".to_owned());
+        }
+        let mut state = self
+            .taps
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.active {
+            return Err("recording is already active".to_owned());
+        }
+        let mut slots = self.taps.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for (source, wanted) in selected.into_iter().enumerate() {
+            if wanted && !NativeAudioTaps::slot_ready(&slots[source]) {
+                return Err(format!("recording source {} is no longer ready", source));
+            }
+        }
+        state.generation = state.generation.saturating_add(1).max(1);
+        state.selected = selected;
+        state.start_ns = MonotonicClock::default().now_ns();
+        state.active = true;
+        for (source, slot) in slots.iter_mut().enumerate() {
+            if selected[source] {
+                slot.recording.as_mut().expect("checked ready").clear();
+                slot.recording_control
+                    .as_ref()
+                    .expect("checked ready")
+                    .arm_generation(state.generation);
+            }
+        }
+        Ok(RecordingLease {
+            taps: self.taps.clone(),
+            generation: state.generation,
+            start_ns: state.start_ns,
+        })
     }
 }
 
@@ -27,6 +146,7 @@ impl TapSlot {
 #[derive(Clone, Default)]
 pub struct NativeAudioTaps {
     slots: Arc<Mutex<[TapSlot; 2]>>,
+    recording: Arc<Mutex<RecordingSession>>,
 }
 impl std::fmt::Debug for NativeAudioTaps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,6 +154,20 @@ impl std::fmt::Debug for NativeAudioTaps {
     }
 }
 impl NativeAudioTaps {
+    pub fn recording_sources(&self) -> RecordingSources {
+        RecordingSources { taps: self.clone() }
+    }
+    fn slot_ready(slot: &TapSlot) -> bool {
+        slot.render_control
+            .as_ref()
+            .is_some_and(AudioTapControl::is_active)
+            && slot.recording.is_some()
+            && slot.recording_control.is_some()
+    }
+    fn recording_available(&self) -> [bool; 2] {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        std::array::from_fn(|source| Self::slot_ready(&slots[source]))
+    }
     /// Primary timed capture is consumed by the AEC worker. Publish only its revocation control
     /// and remove any observer left by an earlier non-AEC generation of this microphone route.
     #[cfg(feature = "aec-prototype")]
@@ -125,6 +259,112 @@ impl NativeAudioTaps {
         }
         *control = Some(reader.control());
         *current = Some(reader);
+    }
+    pub(crate) fn register_recording_render(
+        &self,
+        route_id: &RouteId,
+        incoming: bool,
+        reader: AudioTapReader,
+        recording: RecordingTapReader,
+    ) {
+        // Keep the recording-session -> slots lock order used by begin/drop. A route recovery
+        // can register from its owner thread while the recording worker is polling.
+        let session = self.recording.lock().unwrap_or_else(|e| e.into_inner());
+        let recording_generation = (session.active && session.selected[usize::from(incoming)])
+            .then_some(session.generation);
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[usize::from(incoming)];
+        if slot.route_id.as_ref() != Some(route_id) {
+            slot.close();
+            *slot = TapSlot {
+                route_id: Some(route_id.clone()),
+                ..TapSlot::default()
+            };
+        }
+        if let Some(control) = &slot.render_control {
+            control.close();
+        }
+        if let Some(control) = &slot.recording_control {
+            control.force_disarm();
+        }
+        slot.render_control = Some(reader.control());
+        slot.render = Some(reader);
+        slot.recording_control = Some(recording.control());
+        slot.recording = Some(recording);
+        if let Some(generation) = recording_generation {
+            slot.recording_control
+                .as_ref()
+                .expect("just installed")
+                .arm_generation(generation);
+        }
+        drop(slots);
+        drop(session);
+    }
+}
+
+/// Deterministic source pair used by cross-crate recording tests. It exercises the identical
+/// recorder fan-out, registration and lease code as native output routes, without opening a
+/// device. This is intentionally unavailable from production builds.
+#[cfg(feature = "recording-test-support")]
+pub struct RecordingFixtureWriter {
+    tap: audio_cpal::AudioTapWriter,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+}
+#[cfg(feature = "recording-test-support")]
+impl RecordingFixtureWriter {
+    /// `observed_ns` and `estimated_ns` are process-monotonic values. The fixture is an output
+    /// route, so estimated time must not precede observation.
+    pub fn submit(
+        &mut self,
+        samples: &[f32],
+        observed_ns: u64,
+        estimated_ns: u64,
+    ) -> Result<(), audio_cpal::AudioIoError> {
+        self.tap
+            .submit_synthetic(samples, observed_ns, estimated_ns, observed_ns)
+    }
+    pub fn set_available(&self, available: bool) {
+        self.enabled
+            .store(available, std::sync::atomic::Ordering::Release);
+    }
+}
+#[cfg(feature = "recording-test-support")]
+pub struct RecordingFixture;
+#[cfg(feature = "recording-test-support")]
+impl RecordingFixture {
+    pub fn pair(
+        rates: [u32; 2],
+        channels: [u16; 2],
+    ) -> Result<(NativeAudioTaps, [RecordingFixtureWriter; 2]), audio_cpal::AudioIoError> {
+        use audio_protocol::{AudioFormat, ChannelCount, SampleFormat, SampleRateHz};
+        let taps = NativeAudioTaps::default();
+        let fixture_taps = taps.clone();
+        let make = |source: usize| -> Result<RecordingFixtureWriter, audio_cpal::AudioIoError> {
+            let format = AudioFormat {
+                sample_rate_hz: SampleRateHz::new(rates[source])
+                    .map_err(|_| audio_cpal::AudioIoError::InvalidAudioTapFormat)?,
+                channels: ChannelCount::new(channels[source])
+                    .map_err(|_| audio_cpal::AudioIoError::InvalidAudioTapFormat)?,
+                sample_format: SampleFormat::F32,
+                buffer_size_frames: None,
+            };
+            let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (tap, reader, recording) = audio_cpal::audio_tap_with_recording(
+                format,
+                StreamDirection::Output,
+                enabled.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )?;
+            let route = RouteId::new(if source == 0 {
+                "recording-fixture-you"
+            } else {
+                "recording-fixture-remote"
+            })
+            .expect("static fixture route id");
+            fixture_taps.register_recording_render(&route, source == 1, reader, recording);
+            Ok(RecordingFixtureWriter { tap, enabled })
+        };
+        Ok((taps, [make(0)?, make(1)?]))
     }
 }
 
@@ -296,5 +536,42 @@ mod tests {
                 .unwrap()
                 .is_active()
         );
+    }
+
+    #[test]
+    #[cfg(feature = "recording-test-support")]
+    fn recording_is_cold_until_start_and_independent_of_an_undrained_primary_tap() {
+        let (taps, mut writers) = RecordingFixture::pair([48_000, 44_100], [1, 2]).unwrap();
+        let sources = taps.recording_sources();
+        assert_eq!(sources.available(), [true, true]);
+        // The primary readers are deliberately undrained. Idle recorder blocks are never
+        // retained, and subsequent recorder fan-out remains live after primary overflow.
+        for frame in 0..80_u64 {
+            writers[0]
+                .submit(&[0.25; 256], frame * 6_000_000 + 1, frame * 6_000_000 + 2)
+                .unwrap();
+        }
+        let mut lease = sources.begin([true, false]).unwrap();
+        assert!(lease.read(0).is_none());
+        for frame in 80..84_u64 {
+            writers[0]
+                .submit(&[0.5; 256], frame * 6_000_000 + 1, frame * 6_000_000 + 2)
+                .unwrap();
+            assert_eq!(lease.read(0).unwrap().samples(), &[0.5; 256]);
+        }
+        assert!(lease.read(1).is_none());
+        drop(lease);
+        writers[0]
+            .submit(&[0.75; 256], 600_000_001, 600_000_002)
+            .unwrap();
+        let mut second = sources.begin([true, false]).unwrap();
+        assert!(
+            second.read(0).is_none(),
+            "stopped audio cannot leak into a new lease"
+        );
+        writers[0]
+            .submit(&[1.0; 256], 610_000_001, 610_000_002)
+            .unwrap();
+        assert_eq!(second.read(0).unwrap().samples(), &[1.0; 256]);
     }
 }

@@ -971,17 +971,17 @@ fn build_output_candidate(
     let callback_cancelled = control.cancelled.clone();
     let issues = StreamIssueStore::default();
     let callback_issues = issues.clone();
-    let (tap, reader) = audio_cpal::audio_tap(
+    let (tap, reader, recording) = audio_cpal::audio_tap_with_recording(
         output_config.protocol().clone(),
         StreamDirection::Output,
         enabled.clone(),
         control.cancelled.clone(),
     )?;
-    config.audio_taps.register(
+    config.audio_taps.register_recording_render(
         &config.route_id,
         config.incoming,
-        StreamDirection::Output,
         reader,
+        recording,
     );
     let stream = device.build_output_stream_with_tap(
         &output_config,

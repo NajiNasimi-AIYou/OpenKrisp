@@ -1,0 +1,85 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const apiMocks = vi.hoisted(() => ({
+  getMeetingRecordingStatus: vi.fn(), startMeetingRecording: vi.fn(), stopMeetingRecording: vi.fn(),
+  listMeetingRecordings: vi.fn(), deleteMeetingRecording: vi.fn(), meetingPlaybackPath: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => false, invoke: vi.fn() }));
+vi.mock("./api", () => ({ api: apiMocks }));
+
+import { I18nProvider } from "./i18n";
+import { MeetingRecording } from "./MeetingRecording";
+
+let root: Root;
+let host: HTMLDivElement;
+const ready = { phase: "idle" as const, youAvailable: true, remoteAvailable: true, you: false, remote: false, elapsedMs: 0, gapCount: 0, error: null };
+const recording = { ...ready, phase: "recording" as const, you: true, remote: true, elapsedMs: 65_000, gapCount: 2 };
+const item = { id: "local-1", startedAtMs: Date.UTC(2026, 0, 2, 10), durationMs: 4_000, you: true, remote: false, incomplete: false, gaps: [], gapCount: 0 };
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  vi.resetAllMocks();
+  apiMocks.getMeetingRecordingStatus.mockResolvedValue(ready);
+  apiMocks.listMeetingRecordings.mockResolvedValue([item]);
+  apiMocks.startMeetingRecording.mockResolvedValue(recording);
+  apiMocks.stopMeetingRecording.mockResolvedValue({ ...ready, phase: "finalizing" });
+  apiMocks.meetingPlaybackPath.mockResolvedValue("/safe/meetings/local-1/playback.wav");
+  host = document.createElement("div"); document.body.append(host); root = createRoot(host);
+});
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
+
+function button(label: string) {
+  const result = [...host.querySelectorAll("button")].find((node) => node.textContent === label);
+  if (!result) throw new Error(`Missing button ${label}`);
+  return result;
+}
+async function click(label: string) { await act(async () => { button(label).click(); }); }
+async function render(helpOpen = false) { await act(async () => root.render(<I18nProvider><MeetingRecording helpOpen={helpOpen} /></I18nProvider>)); }
+
+describe("MeetingRecording", () => {
+  it("starts only after an explicit action with the ready, selected sources and offers Stop", async () => {
+    await render();
+    expect(apiMocks.startMeetingRecording).not.toHaveBeenCalled();
+    await click("Record meeting");
+    expect(apiMocks.startMeetingRecording).toHaveBeenCalledWith({ you: true, remote: true });
+    expect(host.textContent).toContain("Recording · 1:05");
+    expect(button("Stop recording")).toBeTruthy();
+    await click("Stop recording");
+    expect(apiMocks.stopMeetingRecording).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an active Stop control visible in Help", async () => {
+    apiMocks.getMeetingRecordingStatus.mockResolvedValue(recording);
+    await render(true);
+    expect(host.textContent).toContain("Recording · 1:05");
+    expect(button("Stop recording")).toBeTruthy();
+  });
+
+  it("retries a failed refresh without treating a stale request as a new recording", async () => {
+    apiMocks.getMeetingRecordingStatus.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(ready);
+    await render();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Could not refresh");
+    await click("Try again");
+    expect(apiMocks.getMeetingRecordingStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("plays a validated local item and confirms inline before stopping playback and deleting it", async () => {
+    await render();
+    await click("Play");
+    expect(apiMocks.meetingPlaybackPath).toHaveBeenCalledWith("local-1");
+    expect(host.querySelector("audio")?.getAttribute("src")).toBe("asset:///safe/meetings/local-1/playback.wav");
+    await click("Delete");
+    expect(host.textContent).toContain("This cannot be undone.");
+    await click("Delete");
+    expect(apiMocks.deleteMeetingRecording).toHaveBeenCalledWith("local-1");
+    expect(host.textContent).toContain("No local recordings yet.");
+  });
+
+  it("does not delete when the inline confirmation is cancelled", async () => {
+    await render(); await click("Delete"); await click("Cancel");
+    expect(apiMocks.deleteMeetingRecording).not.toHaveBeenCalled();
+  });
+});

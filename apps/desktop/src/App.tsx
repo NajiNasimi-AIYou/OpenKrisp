@@ -17,6 +17,7 @@ import { draftSettingsError, requestFromDraft } from "./drafts";
 import { useRouteDraft } from "./useRouteDraft";
 import { isPipeWireDefaultAlias, routeCanStop, routeIsActive, routeSelectionError, routeToStop } from "./routing";
 import { initialDesktopState, normalizeApiError, reduceDesktopState } from "./state";
+import { MeetingRecording } from "./MeetingRecording";
 
 export function App() {
   return <I18nProvider><DesktopApp /></I18nProvider>;
@@ -184,6 +185,8 @@ function DesktopApp() {
           <p role="status">{t("common.waitingDevices")}</p>
         </section>}
     </div>
+
+    <MeetingRecording helpOpen={helpOpen} />
 
     <div hidden={!helpOpen}>
       {snapshot ? <EndpointSetup routing={snapshot.routing} /> : <p className="connection-guide" role="status">{t("common.waitingDevices")}</p>}
