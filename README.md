@@ -76,6 +76,12 @@ reopening the app does not start audio automatically.
 - **To keep it out of the way:** close the window. Audio keeps running; use the
   menu bar or system tray icon to show OpenKrisp again. Choose **Quit** there to
   exit the app.
+- **To record a call locally:** use **Record meeting** below the microphone and
+  speaker panels. It shows which of **You** and **Remote** are ready; recording
+  either source alone is clearly marked as partial. Select **Stop** when you are
+  done and play or delete saved recordings from the local list. Closing the
+  window or quitting saves an active recording before OpenKrisp exits; switching
+  to your call app does not stop it.
 
 ## Need help?
 

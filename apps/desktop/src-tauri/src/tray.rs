@@ -86,7 +86,11 @@ pub(crate) fn dispatch_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
 
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
+        if window.show().is_ok()
+            && let Some(state) = app.try_state::<crate::state::AppState>()
+        {
+            state.main_window_restored();
+        }
         let _ = window.set_focus();
     }
 }

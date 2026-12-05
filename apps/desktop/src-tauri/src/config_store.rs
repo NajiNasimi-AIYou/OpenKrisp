@@ -136,6 +136,13 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
+    #[cfg(test)]
+    pub(crate) fn directory(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map_or_else(std::env::temp_dir, Path::to_path_buf)
+    }
+
     pub fn open(path: PathBuf) -> Self {
         let (initial, load_warning) = match load_settings(&path) {
             Ok(settings) => (settings, None),

@@ -65,18 +65,13 @@ impl ApplicationRoute {
             let cancelled = control.cancelled.clone();
             let issues = StreamIssueStore::default();
             let callback_issues = issues.clone();
-            let (tap, reader) = audio_cpal::audio_tap(
+            let (tap, reader, recording) = audio_cpal::audio_tap_with_recording(
                 output_format.clone(),
                 audio_cpal::StreamDirection::Output,
                 enabled.clone(),
                 control.cancelled.clone(),
             )?;
-            audio_taps.register(
-                &config.id,
-                true,
-                audio_cpal::StreamDirection::Output,
-                reader,
-            );
+            audio_taps.register_recording_render(&config.id, true, reader, recording);
             let output = device.build_output_stream_with_tap(
                 &negotiated,
                 move |samples| {

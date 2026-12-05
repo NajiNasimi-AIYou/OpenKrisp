@@ -98,6 +98,55 @@ struct TapState {
     queued_frames: AtomicUsize,
     high_water_frames: AtomicUsize,
 }
+
+/// Control plane for the optional recording fan-out of a native tap.  It deliberately has no
+/// callback-side locking: recording is armed by the controller before data is copied.
+#[derive(Clone, Debug)]
+pub struct RecordingTapControl {
+    state: Arc<RecordingTapState>,
+}
+#[derive(Debug)]
+struct RecordingTapState {
+    armed: AtomicBool,
+    generation: AtomicU64,
+}
+impl RecordingTapControl {
+    pub fn arm(&self) -> u64 {
+        let generation = self
+            .state
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        self.arm_generation(generation);
+        generation
+    }
+    pub fn arm_generation(&self, generation: u64) {
+        self.state.generation.store(generation, Ordering::Release);
+        self.state.armed.store(true, Ordering::Release);
+    }
+    pub fn disarm(&self, generation: u64) {
+        if self.state.generation.load(Ordering::Acquire) == generation {
+            self.state.armed.store(false, Ordering::Release);
+        }
+    }
+    pub fn force_disarm(&self) {
+        self.state.armed.store(false, Ordering::Release);
+    }
+    fn generation(&self) -> Option<u64> {
+        self.state
+            .armed
+            .load(Ordering::Acquire)
+            .then(|| self.state.generation.load(Ordering::Acquire))
+    }
+    pub fn is_armed(&self) -> bool {
+        self.state.armed.load(Ordering::Acquire)
+    }
+}
+
+struct RecordingBlock {
+    generation: u64,
+    block: TimedAudioBlock,
+}
 /// An owner/error-callback invalidation handle. Closing is permanent for this stream generation.
 #[derive(Clone, Debug)]
 pub struct AudioTapControl {
@@ -145,6 +194,7 @@ pub struct AudioTapWriter {
     frame_position: u64,
     previous_callback: Option<(u64, u64, u64, usize)>,
     max_frames: usize,
+    recording: Option<(HeapProd<RecordingBlock>, RecordingTapControl)>,
 }
 impl AudioTapWriter {
     /// Synthetic backend input for cross-crate offline lifecycle tests. These timestamps are
@@ -254,12 +304,41 @@ impl AudioTapWriter {
     }
     /// Bounded copy; a full tap never changes the primary audio route.
     pub(crate) fn write(&mut self, samples: &[f32], timestamp: AudioTimestamp) {
-        if !self.control.is_active()
-            || timestamp.epoch != self.control.state.epoch.load(Ordering::Acquire)
-        {
+        // The recorder has the route's enabled/cancelled/closed gate, but deliberately does not
+        // inherit the primary reader's epoch. A full AEC/diagnostic queue is allowed to revoke
+        // that primary epoch without discarding an otherwise continuous recording callback.
+        if !self.control.is_active() {
             return;
         }
         let channels = self.format.channels.as_usize();
+        // Fan out a complete native callback before primary queue pressure is inspected. The
+        // primary path below can return at its first full chunk; doing this in the same loop
+        // would silently truncate the remainder of a 1024+ frame callback from recording.
+        if let Some((recording, control)) = &mut self.recording
+            && let Some(generation) = control.generation()
+        {
+            for (index, chunk) in samples.chunks(TAP_BLOCK_FRAMES * channels).enumerate() {
+                let frames = chunk.len() / channels;
+                let mut recording_block = TimedAudioBlock {
+                    timestamp: timestamp.offset(index * TAP_BLOCK_FRAMES),
+                    frames,
+                    discontinuity: false,
+                    samples: [0.0; TAP_BLOCK_FRAMES * 2],
+                };
+                // Primary tap epochs are invalidated by primary-reader pressure. Recording
+                // continuity instead follows this writer's native stream/frame positions; a
+                // physical replacement has a new stream id and is still observable downstream.
+                recording_block.timestamp.epoch = 0;
+                recording_block.samples[..chunk.len()].copy_from_slice(chunk);
+                let _ = recording.try_push(RecordingBlock {
+                    generation,
+                    block: recording_block,
+                });
+            }
+        }
+        if timestamp.epoch != self.control.state.epoch.load(Ordering::Acquire) {
+            return;
+        }
         for (index, chunk) in samples.chunks(TAP_BLOCK_FRAMES * channels).enumerate() {
             let frames = chunk.len() / channels;
             if self.inner.is_full()
@@ -303,6 +382,44 @@ impl AudioTapWriter {
         }
     }
 }
+
+/// Sole consumer for the recording fan-out.  Unlike `AudioTapReader`, this reader is optional
+/// and receives no data at all until its control is armed.
+pub struct RecordingTapReader {
+    inner: HeapCons<RecordingBlock>,
+    control: RecordingTapControl,
+    previous: Option<(u64, u64)>,
+}
+impl RecordingTapReader {
+    pub fn control(&self) -> RecordingTapControl {
+        self.control.clone()
+    }
+    pub fn is_armed(&self) -> bool {
+        self.control.is_armed()
+    }
+    pub fn read(&mut self, generation: u64) -> Option<TimedAudioBlock> {
+        while let Some(block) = self.inner.try_pop() {
+            if block.generation == generation {
+                let mut block = block.block;
+                block.discontinuity = self.previous
+                    != Some((block.timestamp.stream_id, block.timestamp.frame_position));
+                self.previous = Some((
+                    block.timestamp.stream_id,
+                    block
+                        .timestamp
+                        .frame_position
+                        .saturating_add(block.frames as u64),
+                ));
+                return Some(block);
+            }
+        }
+        None
+    }
+    pub fn clear(&mut self) {
+        while self.inner.try_pop().is_some() {}
+        self.previous = None;
+    }
+}
 impl Drop for AudioTapWriter {
     fn drop(&mut self) {
         self.control.close();
@@ -339,6 +456,12 @@ impl AudioTapReader {
     pub fn read(&mut self) -> Option<TimedAudioBlock> {
         self.read_at(self.clock.now_ns())
     }
+    /// Test-only clock injection for deterministic synthetic timestamp fixtures. Production
+    /// callers always use [`Self::read`], which reads the process monotonic clock itself.
+    #[cfg(feature = "test-support")]
+    pub fn read_at_for_test(&mut self, now_ns: u64) -> Option<TimedAudioBlock> {
+        self.read_at(now_ns)
+    }
     fn read_at(&mut self, now_ns: u64) -> Option<TimedAudioBlock> {
         for _ in 0..TAP_CAPACITY_BLOCKS {
             let mut block = self.inner.try_pop()?;
@@ -374,6 +497,34 @@ pub fn audio_tap(
 ) -> Result<(AudioTapWriter, AudioTapReader), AudioIoError> {
     let max_frames = (u64::from(format.sample_rate_hz.get()) / 5).max(1) as usize;
     audio_tap_with_capacity(format, direction, enabled, cancelled, max_frames)
+}
+
+/// Builds a normal tap plus an independently bounded recorder fan-out.  The recorder is cold
+/// until `RecordingTapControl::arm`, therefore idle routes retain no recorder PCM.
+pub fn audio_tap_with_recording(
+    format: AudioFormat,
+    direction: StreamDirection,
+    enabled: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(AudioTapWriter, AudioTapReader, RecordingTapReader), AudioIoError> {
+    let (mut writer, reader) = audio_tap(format, direction, enabled, cancelled)?;
+    let (producer, consumer) = HeapRb::new(TAP_CAPACITY_BLOCKS).split();
+    let control = RecordingTapControl {
+        state: Arc::new(RecordingTapState {
+            armed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+        }),
+    };
+    writer.recording = Some((producer, control.clone()));
+    Ok((
+        writer,
+        reader,
+        RecordingTapReader {
+            inner: consumer,
+            control,
+            previous: None,
+        },
+    ))
 }
 
 /// The same atomic PCM/timestamp transport with a stricter primary-capture frame cap.
@@ -416,6 +567,7 @@ pub fn audio_tap_with_capacity(
             frame_position: 0,
             previous_callback: None,
             max_frames,
+            recording: None,
         },
         AudioTapReader {
             inner: inner_rx,
@@ -533,6 +685,54 @@ mod tests {
         assert_eq!(next.estimated_time_ns, Some(2_030_000_000));
         assert_eq!(next.epoch, gap.epoch);
         assert_eq!(rx.read_at(next.observed_ns).unwrap().samples(), &[0.3; 256]);
+    }
+
+    #[test]
+    fn recording_fanout_preserves_a_whole_multichunk_callback_after_primary_saturation() {
+        let format = AudioFormat {
+            sample_rate_hz: SampleRateHz::new(48_000).unwrap(),
+            channels: ChannelCount::new(1).unwrap(),
+            sample_format: SampleFormat::F32,
+            buffer_size_frames: None,
+        };
+        let (mut writer, _primary, mut recording) = audio_tap_with_recording(
+            format,
+            StreamDirection::Output,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        // Leave the primary reader undrained until its frame budget revokes its epoch.
+        for index in 0..38_u64 {
+            let ts = stamp(
+                &mut writer,
+                TAP_BLOCK_FRAMES,
+                1_000_000_000 + index * 6_000_000,
+            );
+            writer.write(&[0.0; TAP_BLOCK_FRAMES], ts);
+        }
+        let generation = recording.control().arm();
+        let waveform: Vec<f32> = (0..TAP_BLOCK_FRAMES * 4)
+            .map(|n| n as f32 / 1024.0)
+            .collect();
+        let ts = stamp(&mut writer, TAP_BLOCK_FRAMES * 4, 1_300_000_000);
+        // This mirrors output conversion: one native callback is delivered in multiple calls
+        // with a shared observation timestamp and successive frame offsets.
+        writer.write(&waveform[..TAP_BLOCK_FRAMES * 2], ts);
+        writer.write(
+            &waveform[TAP_BLOCK_FRAMES * 2..],
+            ts.offset(TAP_BLOCK_FRAMES * 2),
+        );
+        let mut actual = Vec::new();
+        for index in 0..4 {
+            let block = recording
+                .read(generation)
+                .expect("complete recorder callback");
+            assert_eq!(block.discontinuity, index == 0);
+            actual.extend_from_slice(block.samples());
+        }
+        assert_eq!(actual, waveform);
+        assert!(recording.read(generation).is_none());
     }
 
     #[test]

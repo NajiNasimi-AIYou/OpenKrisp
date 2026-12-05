@@ -150,6 +150,46 @@ li strong { color: var(--text); }
 .app-footer { display: flex; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 11px; line-height: 1.5; text-align: center; padding-top: 12px; }
 .app-footer svg { width: 13px; height: 13px; }
 
+.meeting-recording { margin-top: 24px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.meeting-headline { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
+.meeting-headline > div { min-width: 0; }
+.meeting-headline h2 { font-size: 16px; }
+.meeting-headline p { margin-top: 3px; font-size: 12px; }
+.meeting-stop { margin-left: auto; }
+.meeting-full { margin-top: 16px; }
+.meeting-sources { display: flex; flex-wrap: wrap; gap: 10px 20px; }
+.meeting-sources legend { width: 100%; margin-bottom: 2px; color: var(--muted); font-size: 12px; }
+.meeting-sources label { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+.meeting-sources input { width: 16px; height: 16px; accent-color: var(--accent); }
+.meeting-sources label span { color: var(--muted); font-size: 12px; font-weight: 400; }
+.meeting-hint, .meeting-error { margin-top: 10px; font-size: 12px; }
+.meeting-error { color: #ffd8ca; }
+.meeting-error .text-button { margin-left: 4px; font-size: 12px; }
+.meeting-start { min-height: 40px; margin-top: 14px; }
+.meeting-history { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.meeting-history h3 { margin: 0 0 8px; font-size: 13px; }
+.meeting-history > p { font-size: 12px; }
+.meeting-history ul { display: grid; gap: 0; padding: 0; margin: 0; list-style: none; }
+.meeting-item { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 0; margin: 0; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
+.meeting-item:first-child { border-top: 0; }
+.meeting-item > div:first-child { display: flex; min-width: 0; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.meeting-item strong { color: var(--text); font-size: 12px; font-weight: 600; }
+.meeting-item span, .meeting-item em { color: var(--muted); font-size: 11px; font-style: normal; }
+.meeting-item em { padding: 2px 5px; border: 1px solid var(--control-border); border-radius: 999px; }
+.meeting-item-actions { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.meeting-item-actions button { min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.meeting-item-actions .text-button { padding: 4px 0; }
+.meeting-confirm { max-width: 26ch; color: var(--muted); font-size: 11px; line-height: 1.35; }
+.meeting-recording audio { width: 100%; height: 34px; margin-top: 8px; }
+.meeting-recording-help { margin-top: 0; margin-bottom: 20px; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
+.app-shell:has(> .meeting-recording.is-active) { display: flex; flex-direction: column; }
+.app-shell:has(> .meeting-recording.is-active) > .app-header { order: -2; flex-shrink: 0; }
+.meeting-recording.is-active { position: sticky; z-index: 3; top: 0; order: -1; margin: 0; padding: 10px 0; border-width: 0 0 1px; border-radius: 0; background: var(--background); }
+.meeting-recording.is-active .meeting-full { display: none; }
+.meeting-recording.is-active .meeting-headline p { display: none; }
+.meeting-recording.is-active .meeting-headline h2 { font-size: 14px; }
+.meeting-active-sources { color: var(--muted); font-size: 12px; }
+
 .help-heading { padding: 12px 0 20px; }
 .help-heading h1:focus { outline: none; }
 .connection-guides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
@@ -218,6 +258,10 @@ code { overflow-wrap: anywhere; color: var(--accent); }
   .connection-guide { padding: 18px 16px; }
   .help-action { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .help-action > button { justify-self: start; }
+  .meeting-recording { padding: 16px; }
+  .meeting-recording.is-active { padding: 9px 0; }
+  .meeting-item { align-items: flex-start; flex-direction: column; }
+  .meeting-item-actions { width: 100%; }
 }
 @media (max-width: 360px) {
   .app-shell { padding-inline: 16px; }

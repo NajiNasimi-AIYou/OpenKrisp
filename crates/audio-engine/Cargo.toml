@@ -28,6 +28,7 @@ cpal.workspace = true
 
 [features]
 aec-prototype = ["dep:aec-webrtc"]
+recording-test-support = ["audio-cpal/test-support"]
 
 [[example]]
 name = "aec_duplex"
