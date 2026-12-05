@@ -122,10 +122,10 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
     if (busy || !items.some(({ id }) => id === item.id)) return;
     setBusy(true); setError(null);
     try {
-      const path = await api.meetingPlaybackPath(item.id);
+      const source = await api.meetingPlaybackSource(item.id);
       if (!mounted.current || !items.some(({ id }) => id === item.id)) return;
       if (audio.current) {
-        audio.current.src = convertFileSrc(path);
+        audio.current.src = source.kind === "file" ? convertFileSrc(source.path) : source.url;
         await audio.current.play();
         setPlaying(item.id);
       }
@@ -171,7 +171,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
           <div className="meeting-item-actions"><button className="secondary" disabled={busy} onClick={() => void play(item)}>{playing === item.id ? t("meeting.playing") : t("meeting.play")}</button>{confirming === item.id ? <><span className="meeting-confirm">{t("meeting.deleteConfirm")}</span><button className="secondary" disabled={busy} onClick={() => void remove(item)}>{t("meeting.delete")}</button><button className="text-button" onClick={() => setConfirming(null)}>{t("meeting.cancel")}</button></> : <button className="text-button" disabled={busy} onClick={() => setConfirming(item.id)}>{t("meeting.delete")}</button>}</div>
         </li>)}</ul>}
       </div>
-      <audio ref={audio} controls onEnded={() => setPlaying(null)} hidden={!playing} />
+      <audio ref={audio} controls onLoadedMetadata={() => setError(null)} onError={() => { setPlaying(null); setError(t("meeting.playbackFailed")); }} onEnded={() => setPlaying(null)} hidden={!playing} />
     </div> : null}
   </section>;
 }

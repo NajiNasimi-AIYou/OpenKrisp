@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const apiMocks = vi.hoisted(() => ({
   getMeetingRecordingStatus: vi.fn(), startMeetingRecording: vi.fn(), stopMeetingRecording: vi.fn(),
-  listMeetingRecordings: vi.fn(), deleteMeetingRecording: vi.fn(), meetingPlaybackPath: vi.fn(),
+  listMeetingRecordings: vi.fn(), deleteMeetingRecording: vi.fn(), meetingPlaybackSource: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => false, invoke: vi.fn() }));
 vi.mock("./api", () => ({ api: apiMocks }));
@@ -26,7 +26,7 @@ beforeEach(() => {
   apiMocks.listMeetingRecordings.mockResolvedValue([item]);
   apiMocks.startMeetingRecording.mockResolvedValue(recording);
   apiMocks.stopMeetingRecording.mockResolvedValue({ ...ready, phase: "finalizing" });
-  apiMocks.meetingPlaybackPath.mockResolvedValue("/safe/meetings/local-1/playback.wav");
+  apiMocks.meetingPlaybackSource.mockResolvedValue({ kind: "file", path: "/safe/meetings/local-1/playback.wav" });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
@@ -69,13 +69,31 @@ describe("MeetingRecording", () => {
   it("plays a validated local item and confirms inline before stopping playback and deleting it", async () => {
     await render();
     await click("Play");
-    expect(apiMocks.meetingPlaybackPath).toHaveBeenCalledWith("local-1");
+    expect(apiMocks.meetingPlaybackSource).toHaveBeenCalledWith("local-1");
     expect(host.querySelector("audio")?.getAttribute("src")).toBe("asset:///safe/meetings/local-1/playback.wav");
     await click("Delete");
     expect(host.textContent).toContain("This cannot be undone.");
     await click("Delete");
     expect(apiMocks.deleteMeetingRecording).toHaveBeenCalledWith("local-1");
     expect(host.textContent).toContain("No local recordings yet.");
+  });
+
+  it("uses the native loopback URL directly and keeps native audio seek controls", async () => {
+    apiMocks.meetingPlaybackSource.mockResolvedValue({ kind: "loopback", url: "http://127.0.0.1:48152/recording.wav?token=validated" });
+    await render(); await click("Play");
+    const player = host.querySelector("audio")!;
+    expect(player.getAttribute("src")).toBe("http://127.0.0.1:48152/recording.wav?token=validated");
+    expect(player.controls).toBe(true);
+    await act(async () => player.dispatchEvent(new Event("loadedmetadata")));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("surfaces a native playback error and returns the player to an inactive state", async () => {
+    await render(); await click("Play");
+    const player = host.querySelector("audio")!;
+    await act(async () => player.dispatchEvent(new Event("error")));
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Could not play");
+    expect(player.hidden).toBe(true);
   });
 
   it("does not delete when the inline confirmation is cancelled", async () => {

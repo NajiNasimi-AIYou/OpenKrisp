@@ -42,7 +42,7 @@ fn with_invoke_handler<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::
         commands::stop_meeting_recording,
         commands::list_meeting_recordings,
         commands::delete_meeting_recording,
-        commands::meeting_playback_path,
+        commands::meeting_playback_source,
         commands::get_engine_snapshot,
         commands::get_settings,
         commands::save_settings,

@@ -1,9 +1,13 @@
 //! Native-only meeting recorder.  PCM never crosses the Tauri IPC boundary.
 
+#[cfg(any(target_os = "linux", test))]
+mod playback;
 mod storage;
 
 #[cfg(test)]
 mod end_to_end;
+#[cfg(test)]
+mod playback_tests;
 
 use std::{
     io,
@@ -21,6 +25,15 @@ use serde::Serialize;
 
 pub(crate) use storage::MeetingSummary;
 use storage::{MeetingWriter, Store};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum PlaybackSource {
+    #[cfg(not(target_os = "linux"))]
+    File { path: String },
+    #[cfg(target_os = "linux")]
+    Loopback { url: String },
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_BLOCKS_PER_SOURCE_TICK: usize = 32;
@@ -118,6 +131,9 @@ pub(crate) struct MeetingService {
     lifecycle: Arc<Mutex<()>>,
     shutting_down: Arc<AtomicBool>,
     update_blocked: Arc<AtomicBool>,
+    window_closed: Arc<AtomicBool>,
+    #[cfg(any(target_os = "linux", test))]
+    playback: Arc<Mutex<Option<(String, playback::PlaybackServer)>>>,
 }
 
 impl MeetingService {
@@ -134,6 +150,9 @@ impl MeetingService {
             lifecycle: Arc::new(Mutex::new(())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             update_blocked: Arc::new(AtomicBool::new(false)),
+            window_closed: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(target_os = "linux", test))]
+            playback: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -156,7 +175,9 @@ impl MeetingService {
     }
 
     pub(crate) fn start(&self, request: StartRequest) -> Result<MeetingStatus, String> {
-        if self.shutting_down.load(Ordering::Acquire) || self.update_blocked.load(Ordering::Acquire)
+        if self.shutting_down.load(Ordering::Acquire)
+            || self.update_blocked.load(Ordering::Acquire)
+            || self.window_closed.load(Ordering::Acquire)
         {
             return Err("OpenKrisp is updating or shutting down.".to_owned());
         }
@@ -167,7 +188,9 @@ impl MeetingService {
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.shutting_down.load(Ordering::Acquire) || self.update_blocked.load(Ordering::Acquire)
+        if self.shutting_down.load(Ordering::Acquire)
+            || self.update_blocked.load(Ordering::Acquire)
+            || self.window_closed.load(Ordering::Acquire)
         {
             return Err("OpenKrisp is updating or shutting down.".to_owned());
         }
@@ -192,6 +215,9 @@ impl MeetingService {
                 .session
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.window_closed.load(Ordering::Acquire) {
+                return Err("OpenKrisp window is closed.".to_owned());
+            }
             if session.phase != Phase::Idle && session.phase != Phase::Error {
                 return Err("A meeting recording is already active.".to_owned());
             }
@@ -295,6 +321,7 @@ impl MeetingService {
         if let Some(worker) = worker {
             let _ = worker.join();
         }
+        self.revoke_playback();
     }
 
     /// Atomically prevents a new recorder from being armed while update installation is pending.
@@ -323,11 +350,102 @@ impl MeetingService {
     }
 
     pub(crate) fn delete(&self, id: &str) -> io::Result<()> {
-        self.store.delete(id)
+        // Serialize deletion with lookup/open/publication. A successful delete cannot race a
+        // newly published ticket for the same session, while deleting another item preserves
+        // the active item.
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.store.delete(id)?;
+        self.revoke_playback_id(id);
+        Ok(())
     }
 
-    pub(crate) fn playback_path(&self, id: &str) -> io::Result<PathBuf> {
-        self.store.playback_path(id)
+    pub(crate) fn playback_source(&self, id: &str) -> io::Result<PlaybackSource> {
+        // Keep validation, opening and publication under the same lifecycle gate as delete and
+        // shutdown. This prevents a late Play from installing a new loopback ticket after close.
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) || self.window_closed.load(Ordering::Acquire)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "application is shutting down",
+            ));
+        }
+        let path = self.store.playback_path(id)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.revoke_playback();
+            let (server, url) = playback::PlaybackServer::start(path)?;
+            let mut playback = self
+                .playback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.window_closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "window is closed",
+                ));
+            }
+            *playback = Some((id.to_owned(), server));
+            Ok(PlaybackSource::Loopback { url })
+        }
+        #[cfg(not(target_os = "linux"))]
+        path.into_os_string()
+            .into_string()
+            .map(|path| PlaybackSource::File { path })
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "playback path is not Unicode"))
+    }
+
+    fn revoke_playback(&self) {
+        #[cfg(any(target_os = "linux", test))]
+        if let Some((_, server)) = self
+            .playback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            server.revoke();
+        }
+    }
+
+    /// Close-to-tray stops exposing the selected loopback URL immediately; it intentionally
+    /// never waits for a streaming worker or takes the lifecycle gate.
+    pub(crate) fn on_window_close(&self) {
+        self.begin_window_close();
+        let _ = self.stop();
+        self.revoke_playback();
+    }
+
+    pub(crate) fn begin_window_close(&self) {
+        self.window_closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn allow_after_window_restore(&self) {
+        self.window_closed.store(false, Ordering::Release);
+    }
+
+    fn revoke_playback_id(&self, id: &str) {
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = id;
+        #[cfg(any(target_os = "linux", test))]
+        {
+            let mut active = self
+                .playback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active
+                .as_ref()
+                .is_some_and(|(active_id, _)| active_id == id)
+                && let Some((_, server)) = active.take()
+            {
+                server.revoke();
+            }
+        }
     }
 
     fn fail(&self, message: String) {
@@ -512,5 +630,31 @@ mod tests {
                 .is_err()
         );
         service.unblock_after_update();
+    }
+
+    #[test]
+    fn window_close_rejects_late_start_until_restore() {
+        let directory = tempfile::tempdir().expect("private test directory");
+        let (taps, _writers) = RecordingFixture::pair([48_000, 48_000], [1, 1]).expect("fixture");
+        let service =
+            MeetingService::new(directory.path().join("meetings"), taps.recording_sources())
+                .expect("service");
+        service.on_window_close();
+        assert!(
+            service
+                .start(StartRequest {
+                    you: true,
+                    remote: false
+                })
+                .is_err()
+        );
+        service.allow_after_window_restore();
+        service
+            .start(StartRequest {
+                you: true,
+                remote: false,
+            })
+            .expect("restored start");
+        service.shutdown();
     }
 }

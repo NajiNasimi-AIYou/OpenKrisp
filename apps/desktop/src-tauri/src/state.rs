@@ -196,7 +196,11 @@ impl AppState {
     /// Window close saves a current meeting asynchronously. The worker owns its disk I/O, so
     /// the close event stays on the native UI thread only long enough to request the cutoff.
     pub(crate) fn finalize_meeting_on_window_close(&self) {
-        let _ = self.meeting.stop();
+        self.meeting.on_window_close();
+    }
+
+    pub(crate) fn main_window_restored(&self) {
+        self.meeting.allow_after_window_restore();
     }
 
     /// Idempotently stops active routes, joins the supervisor, then joins the event bridge.

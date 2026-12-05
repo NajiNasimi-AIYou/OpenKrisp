@@ -28,6 +28,8 @@ denoise-dfn = { path = "../../../crates/denoise-dfn", optional = true }
 audio-engine = { path = "../../../crates/audio-engine", features = ["aec-prototype"] }
 audio-protocol = { path = "../../../crates/audio-protocol" }
 getrandom = "=0.4.3"
+http-range = "=0.1.6"
+httparse = "=1.10.1"
 reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls-no-provider"] }
 semver = "=1.0.28"
 serde.workspace = true

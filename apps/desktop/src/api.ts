@@ -64,6 +64,11 @@ export interface MeetingRecordingSummary {
   gaps: MeetingGap[];
   gapCount: number;
 }
+
+/** A native-validated, finalized recording source. Loopback URLs are local-only. */
+export type MeetingPlaybackSource =
+  | { kind: "file"; path: string }
+  | { kind: "loopback"; url: string };
 export type MicTestAction = "finish" | "play" | "pause" | "original" | "cleaned" | "discard";
 
 export interface AudioFormat {
@@ -288,7 +293,7 @@ export const api = {
   stopMeetingRecording: () => invoke<MeetingRecordingStatus>("stop_meeting_recording"),
   listMeetingRecordings: () => invoke<MeetingRecordingSummary[]>("list_meeting_recordings"),
   deleteMeetingRecording: (id: string) => invoke<void>("delete_meeting_recording", { id }),
-  meetingPlaybackPath: (id: string) => invoke<string>("meeting_playback_path", { id }),
+  meetingPlaybackSource: (id: string) => invoke<MeetingPlaybackSource>("meeting_playback_source", { id }),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

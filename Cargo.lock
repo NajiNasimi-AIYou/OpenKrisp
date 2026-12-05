@@ -3002,6 +3002,8 @@ dependencies = [
  "base64 0.22.1",
  "denoise-dfn",
  "getrandom 0.4.3",
+ "http-range",
+ "httparse",
  "minisign-verify",
  "reqwest",
  "semver",

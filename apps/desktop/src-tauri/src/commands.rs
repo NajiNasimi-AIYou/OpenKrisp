@@ -59,20 +59,17 @@ pub async fn delete_meeting_recording(
 }
 
 #[tauri::command]
-pub async fn meeting_playback_path(
+pub async fn meeting_playback_source(
     id: String,
     state: State<'_, AppState>,
-) -> Result<String, ApiError> {
+) -> Result<crate::meeting::PlaybackSource, ApiError> {
     let meeting = state.meeting.clone();
-    let path = tauri::async_runtime::spawn_blocking(move || meeting.playback_path(&id))
+    tauri::async_runtime::spawn_blocking(move || meeting.playback_source(&id))
         .await
         .map_err(|error| ApiError::internal(format!("Recording task failed: {error}")))?
         .map_err(|error| {
             ApiError::invalid_configuration(format!("Recording is unavailable: {error}"))
-        })?;
-    path.into_os_string()
-        .into_string()
-        .map_err(|_| ApiError::internal("Validated recording path is not valid Unicode."))
+        })
 }
 
 #[tauri::command]

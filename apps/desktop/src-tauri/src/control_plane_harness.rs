@@ -643,7 +643,7 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         "stop-meeting-recording",
         "list-meeting-recordings",
         "delete-meeting-recording",
-        "meeting-playback-path",
+        "meeting-playback-source",
         "get-engine-snapshot",
         "get-settings",
         "save-settings",

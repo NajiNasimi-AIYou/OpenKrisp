@@ -91,6 +91,7 @@ fn service_captures_synchronized_tracks_without_idle_capture_and_survives_relaun
     let you = read_pcm16_mono(&first_directory.join("you.wav"));
     let remote = read_pcm16_mono(&first_directory.join("remote.wav"));
     let playback_path = service
+        .store
         .playback_path(&first.id)
         .expect("validated playback path");
     let playback = read_pcm16_mono(&playback_path);

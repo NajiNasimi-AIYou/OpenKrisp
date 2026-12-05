@@ -21,7 +21,7 @@
     "allow-stop-meeting-recording",
     "allow-list-meeting-recordings",
     "allow-delete-meeting-recording",
-    "allow-meeting-playback-path",
+    "allow-meeting-playback-source",
     "allow-get-engine-snapshot",
     "allow-get-settings",
     "allow-save-settings",

@@ -14,7 +14,7 @@ const COMMANDS: &[&str] = &[
     "stop_meeting_recording",
     "list_meeting_recordings",
     "delete_meeting_recording",
-    "meeting_playback_path",
+    "meeting_playback_source",
     "get_engine_snapshot",
     "get_settings",
     "save_settings",

@@ -136,9 +136,17 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
         String::new()
     };
     let revision = page + 1;
+    // Linux must use the service's loopback descriptor because WebKitGTK media cannot consume
+    // `asset:` directly. macOS keeps exercising the regular scoped asset path.
+    let expects_loopback = cfg!(target_os = "linux");
     let script = format!(
         r#"(async () => {{
         const invoke = window.__TAURI_INTERNALS__.invoke;
+        // Intentionally exclude currentSrc, which can contain the loopback bearer token.
+        const mediaFailure = (audio) => {{
+            const scheme = audio.currentSrc ? new URL(audio.currentSrc).protocol : 'none';
+            return `media error=${{audio.error?.code ?? 'none'}} ready=${{audio.readyState}} network=${{audio.networkState}} scheme=${{scheme}}`;
+        }};
         {starts}
         const micTest = await invoke('get_mic_test_status');
         if (!micTest || !micTest.phase) throw Error('mic test IPC unavailable');
@@ -175,13 +183,28 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
             play.click();
             const audio = document.querySelector('.meeting-recording audio');
             audio.muted = true;
-            while (!(audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0)) {{
-                if (Date.now() > historyDeadline) throw Error('native playback audio did not load');
+            while (!audio.currentSrc) {{
+                if (Date.now() > historyDeadline) throw Error(`native playback source was not assigned: ${{mediaFailure(audio)}}`);
                 await new Promise(resolve => setTimeout(resolve, 25));
             }}
-            audio.currentTime = Math.min(audio.duration / 2, 0.02);
-            await new Promise(resolve => setTimeout(resolve, 50));
-            if (!(audio.currentTime > 0)) throw Error('native playback audio did not seek');
+            const scheme = new URL(audio.currentSrc).protocol;
+            if ({expects_loopback} ? scheme !== 'http:' : scheme !== 'asset:') {{
+                throw Error(`unexpected native playback scheme: ${{scheme}}`);
+            }}
+            while (!(audio.readyState >= 1 && Number.isFinite(audio.duration) && audio.duration > 0)) {{
+                if (audio.error) throw Error(mediaFailure(audio));
+                if (Date.now() > historyDeadline) throw Error(`native playback audio did not load: ${{mediaFailure(audio)}}`);
+                await new Promise(resolve => setTimeout(resolve, 25));
+            }}
+            const target = Math.min(audio.duration / 2, 0.02);
+            audio.pause();
+            const seeked = new Promise((resolve, reject) => {{
+                const timeout = setTimeout(() => reject(Error(`native playback seek timed out: ${{mediaFailure(audio)}}`)), 3000);
+                audio.addEventListener('seeked', () => {{ clearTimeout(timeout); resolve(); }}, {{ once: true }});
+            }});
+            audio.currentTime = target;
+            await seeked;
+            if (!(audio.currentTime > 0 && Math.abs(audio.currentTime - target) < 0.02)) throw Error(`native playback seek missed target: ${{mediaFailure(audio)}}`);
             const remove = item.querySelector('.meeting-item-actions button.text-button');
             remove.click();
             while (!item.querySelector('.meeting-confirm')) {{
@@ -207,12 +230,14 @@ pub(crate) fn page_loaded<R: Runtime>(webview: &Webview<R>, payload: &PageLoadPa
         .eval(&script)
         .expect("native webview evaluates smoke script");
 }
+
 fn start_script() -> String {
     ["smoke-microphone", "smoke-incoming"].into_iter().enumerate().map(|(index, id)| {
         format!(r#"await invoke('start_route', {{request:{{routeId:'{id}',sourceDeviceId:'smoke:input',sourceKind:'{}',destinationDeviceId:'smoke:output',destinationKind:'physical_output',mode:'{}',targetLatencyMs:40,denoise:{{enabled:true,attenuationLimitDb:null,postFilterEnabled:false}},echoCancellation:false}}}});"#,
             if index == 0 { "physical_input" } else { "system_loopback" }, if index == 0 { "speech_denoise" } else { "aligned_bypass" })
     }).collect()
 }
+#[track_caller]
 fn wait_until(condition: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !condition() {
@@ -272,17 +297,6 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
                 wait_until(|| meeting_phase(&app) == "idle");
                 let recordings = app.state::<AppState>().meeting.list().unwrap();
                 assert_eq!(recordings.len(), 1);
-                let playback = app
-                    .state::<AppState>()
-                    .meeting
-                    .playback_path(&recordings[0].id)
-                    .expect("fixture playback is validated before webview access");
-                // The packaged smoke library is deliberately a temporary directory, not the
-                // production $APPLOCALDATA scope. Allow only this validated, finalized file so
-                // the real WebView asset protocol can load it; desktop-smoke is opt-in.
-                app.asset_protocol_scope()
-                    .allow_file(&playback)
-                    .expect("fixture playback is in the smoke-only asset scope");
                 record(&app, "close_saves_meeting_recording");
             }
             assert_eq!(
@@ -307,13 +321,29 @@ pub(crate) fn exercise<R: Runtime>(app: &AppHandle<R>) {
             on_main(&app, |app| crate::tray::dispatch_menu(app, "show"));
             wait_until(|| window.is_visible().unwrap());
             record(&app, "tray_show_restores_window");
+            #[cfg(target_os = "macos")]
+            if fixture {
+                let recordings = app.state::<AppState>().meeting.list().unwrap();
+                let source = app
+                    .state::<AppState>()
+                    .meeting
+                    .playback_source(&recordings[0].id)
+                    .expect("fixture playback descriptor opens after window restore");
+                let crate::meeting::PlaybackSource::File { path } = source;
+                // The packaged smoke library is deliberately a temporary directory, not the
+                // production $APPLOCALDATA scope. macOS exercises the ordinary scoped asset
+                // path after close/save completes; Linux uses the service-provided loopback URL.
+                app.asset_protocol_scope()
+                    .allow_file(path)
+                    .expect("fixture playback is in the smoke-only asset scope");
+            }
             on_main(&app, |app| {
                 app.get_webview_window("main")
                     .unwrap()
                     .eval("window.location.reload()")
                     .unwrap()
             });
-            wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision == 2);
+            wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision >= 2);
             record(&app, "reload_reconciles_native_state");
             if fixture {
                 wait_until(|| app.state::<AppState>().settings_writer.snapshot().revision == 3);
