@@ -456,6 +456,12 @@ impl AudioTapReader {
     pub fn read(&mut self) -> Option<TimedAudioBlock> {
         self.read_at(self.clock.now_ns())
     }
+    /// Test-only clock injection for deterministic synthetic timestamp fixtures. Production
+    /// callers always use [`Self::read`], which reads the process monotonic clock itself.
+    #[cfg(feature = "test-support")]
+    pub fn read_at_for_test(&mut self, now_ns: u64) -> Option<TimedAudioBlock> {
+        self.read_at(now_ns)
+    }
     fn read_at(&mut self, now_ns: u64) -> Option<TimedAudioBlock> {
         for _ in 0..TAP_CAPACITY_BLOCKS {
             let mut block = self.inner.try_pop()?;

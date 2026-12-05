@@ -350,7 +350,7 @@ mod tests {
         writer
             .submit_synthetic(samples, at_ns, at_ns + 1, at_ns)
             .unwrap();
-        reader.read().unwrap()
+        reader.read_at_for_test(at_ns).unwrap()
     }
 
     fn paired_blocks(
@@ -375,13 +375,15 @@ mod tests {
         writer
             .submit_synthetic(samples[0], first_at_ns, first_at_ns + 1, first_at_ns)
             .unwrap();
+        // Consume the first callback before a later synthetic callback can legitimately revoke
+        // the primary tap generation because of its intentionally injected timing gap.
+        let mut first = reader.read_at_for_test(first_at_ns).unwrap();
+        first.discontinuity = false;
         let second_at_ns = first_at_ns + 256 * NS_PER_SECOND / u64::from(rate) + extra_delay_ns;
         writer
             .submit_synthetic(samples[1], second_at_ns, second_at_ns + 1, second_at_ns)
             .unwrap();
-        let mut first = reader.read().unwrap();
-        first.discontinuity = false;
-        let second = reader.read().unwrap();
+        let second = reader.read_at_for_test(second_at_ns).unwrap();
         [first, second]
     }
 
