@@ -100,6 +100,18 @@ export interface MeetingNotes {
   error: MeetingNotesError;
 }
 
+export type MeetingAskError = "invalidQuestion" | "transcriptUnavailable" | "transcriptTooLarge" | "serviceUnavailable" | "modelMissing" | "remoteModel" | "processingFailed" | "interrupted" | "busy";
+export interface MeetingAnswerCitation {
+  segmentIndex: number;
+  source: "you" | "remote";
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+export type MeetingAskResult =
+  | { status: "answered"; answer: string; citations: MeetingAnswerCitation[] }
+  | { status: "insufficient"; citations: [] };
+
 /** A native-validated, finalized recording source. Loopback URLs are local-only. */
 export type MeetingPlaybackSource =
   | { kind: "file"; path: string }
@@ -333,6 +345,7 @@ export const api = {
   startMeetingTranscription: (id: string) => invoke<MeetingTranscript>("start_meeting_transcription", { id }),
   getMeetingNotes: (id: string) => invoke<MeetingNotes>("get_meeting_notes", { id }),
   startMeetingNotes: (id: string) => invoke<MeetingNotes>("start_meeting_notes", { id }),
+  askMeeting: (request: { id: string; question: string }) => invoke<MeetingAskResult>("ask_meeting", request),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

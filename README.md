@@ -105,9 +105,28 @@ to play the matching passage of the recording.
 Notes are an opt-in, on-demand action. They require a local
 [Ollama](https://ollama.com/) installation and the `qwen2.5:3b` model; see the
 [local meeting-notes setup](docs/INSTALLATION.md#local-meeting-notes). OpenKrisp
-connects only to Ollama's local default address, `127.0.0.1:11434`. It does not
-upload recordings or transcripts, use a remote/cloud model, or send action items
-to a task service. You review and act on any generated notes yourself.
+connects only to its fixed loopback Ollama address, `127.0.0.1:11434`, with
+proxies and redirects disabled; it rejects cloud-model selections and remote
+model markers. Transcript text is therefore sent only to the Ollama process
+listening at that address, and never to an endpoint configured by the app.
+
+That loopback port is unauthenticated, however, and OpenKrisp cannot attest to
+which process owns it or to that process's own network behavior. Treat the
+local Ollama instance as trusted and configure it for local-only operation (for
+example, start official Ollama with `OLLAMA_NO_CLOUD=1`); see the installation
+guide. OpenKrisp does not itself upload recordings or transcripts, choose a
+remote/cloud model, or send action items to a task service.
+
+## Ask a saved meeting (optional)
+
+After a recording has a ready transcript, open **Ask** in its row, enter a
+question, and select **Ask question**. OpenKrisp produces an extractive answer
+only from that saved transcript and includes timestamped source citations. If
+the transcript does not contain enough evidence, it says so instead of guessing.
+Questions and answers are not saved to the recording.
+
+This uses the same local Ollama setup as meeting notes; see
+[local meeting-notes setup](docs/INSTALLATION.md#local-meeting-notes).
 
 ## Need help?
 

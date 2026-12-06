@@ -271,10 +271,18 @@ and select **Generate notes**. The result has **Summary**, **Decisions**, and
 **Action items** sections; select an item to play the corresponding recorded
 passage.
 
-OpenKrisp uses an Ollama server running on the same computer, at its default
-loopback address `127.0.0.1:11434`. The app sends the transcript only to that
-local service. It does not upload recordings or transcripts, call remote/cloud
-models, or create/send tasks in another service.
+OpenKrisp connects only to a trusted Ollama server on the same computer at its
+fixed loopback address, `127.0.0.1:11434`. Its client disables proxies and
+redirects, and rejects cloud-model selections and remote model markers. The app
+therefore sends transcript text only to the process listening at that address;
+it cannot be configured to use another endpoint.
+
+This is a client-side boundary, not process attestation: the loopback port is
+unauthenticated, and OpenKrisp cannot verify which program owns it or whether
+that program itself sends data elsewhere. Install and run only an Ollama process
+you trust, and configure that process for local-only operation. OpenKrisp itself
+does not upload recordings or transcripts, select a remote/cloud model, or
+create/send tasks in another service.
 
 ### Install Ollama and the default model
 
@@ -286,6 +294,21 @@ it is not already running, then download the default local model once:
 ```sh
 ollama pull qwen2.5:3b
 ```
+
+For a local-only server, fully quit any existing Ollama app or service and
+restart the official Ollama server with `OLLAMA_NO_CLOUD=1` in its environment.
+For example, when starting it from a terminal:
+
+```sh
+OLLAMA_NO_CLOUD=1 ollama serve
+```
+
+The environment is read by the server process, so setting it after Ollama is
+already running has no effect; quit and restart Ollama completely. Keep using
+the official Ollama setup appropriate to your platform if it starts Ollama as a
+service, and ensure that service is restarted with the variable configured. See
+the [official Ollama cloud-features configuration guidance](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features)
+for current platform-specific instructions.
 
 The download is about 1.9 GB. The model remains in Ollama's local model store;
 consult the upstream [Qwen2.5 model page](https://ollama.com/library/qwen2.5:3b)
@@ -314,6 +337,29 @@ the `ollama pull` command above (or pull the model named by
 `OPENKRISP_NOTES_MODEL`) and try again. The upstream
 [Ollama documentation](https://docs.ollama.com/) has additional platform and
 service troubleshooting.
+
+## Ask a saved meeting
+
+Question answering uses the same local Ollama installation and model as meeting
+notes. First create a transcript for a saved recording. Open **Ask** in that
+recording's row, type a question (up to 2,000 characters), then select **Ask
+question**. The reply is extractive: it uses only evidence from the saved
+transcript and shows the cited speaker and timestamp. If the transcript cannot
+support an answer, OpenKrisp returns an insufficient-evidence result instead of
+inventing one.
+
+To keep local model work bounded, question answering accepts up to 8,192
+transcript segments and 128 KiB of cumulative UTF-8 transcript text. Separate
+prompt and evidence bounds can also reject an unusually complex transcript. If
+a saved transcript exceeds a limit, it remains available to read and play; ask
+a question about a shorter recording or use the transcript directly instead.
+
+Questions, answers, and citations are kept only for the current response; they
+are not written to the recording library. The same trusted-local-Ollama boundary
+applies: OpenKrisp uses only `127.0.0.1:11434` with proxies and redirects
+disabled, rejects cloud/remote model signals, and cannot authenticate or attest
+to the process listening on that port. Use a trusted local-only Ollama server,
+such as one restarted with `OLLAMA_NO_CLOUD=1`.
 
 ## Verification and remaining acceptance
 

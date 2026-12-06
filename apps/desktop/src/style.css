@@ -202,6 +202,24 @@ li strong { color: var(--text); }
 .meeting-note-item > span { overflow-wrap: anywhere; font-size: 12px; line-height: 1.4; }
 .meeting-note-item small { color: var(--muted); font-size: 11px; line-height: 1.35; }
 .meeting-notes-refresh { justify-self: start; }
+.meeting-ask { display: grid; flex: 0 0 100%; gap: 9px; width: 100%; padding: 12px 0 2px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
+.meeting-ask > p, .meeting-ask form > label { margin: 0; color: var(--muted); font-size: 12px; }
+.meeting-ask form { display: grid; gap: 6px; max-width: 75ch; }
+.meeting-ask input { width: 100%; }
+.meeting-ask-recovery { display: grid; justify-items: start; gap: 7px; }
+.meeting-ask-recovery p { margin: 0; color: var(--muted); font-size: 12px; }
+.meeting-ask-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.meeting-ask-actions span { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.meeting-ask-actions button { min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.meeting-ask .meeting-error { display: grid; justify-items: start; gap: 7px; }
+.meeting-ask .meeting-error p, .meeting-answer > p, .meeting-ask-insufficient { margin: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; }
+.meeting-answer { display: grid; gap: 10px; max-width: 75ch; }
+.meeting-citations h4 { margin: 0 0 5px; color: var(--text); font-size: 12px; font-weight: 650; }
+.meeting-citations ul { display: grid; gap: 5px; padding: 0; margin: 0; list-style: none; }
+.meeting-citation { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 8px; width: 100%; padding: 8px 9px; color: var(--text); text-align: left; border-color: var(--control-border); background: var(--background); }
+.meeting-citation:hover:not(:disabled), .meeting-citation.is-active { border-color: var(--accent); background: var(--accent-soft); }
+.meeting-citation span:first-child { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.meeting-citation span:last-child { min-width: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.4; }
 .meeting-recording-help { margin-top: 0; margin-bottom: 20px; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
 .app-shell:has(> .meeting-recording.is-active) { display: flex; flex-direction: column; }
 .app-shell:has(> .meeting-recording.is-active) > .app-header { order: -2; flex-shrink: 0; }
@@ -282,8 +300,9 @@ code { overflow-wrap: anywhere; color: var(--accent); }
   .meeting-recording { padding: 16px; }
   .meeting-recording.is-active { padding: 9px 0; }
   .meeting-item { align-items: stretch; flex-direction: column; }
-  .meeting-item-details, .meeting-item-actions, .meeting-transcript, .meeting-notes { flex: none; width: 100%; max-width: 100%; min-width: 0; }
+  .meeting-item-details, .meeting-item-actions, .meeting-transcript, .meeting-notes, .meeting-ask { flex: none; width: 100%; max-width: 100%; min-width: 0; }
   .meeting-transcript-segment { grid-template-columns: 1fr; gap: 3px; }
+  .meeting-citation { grid-template-columns: 1fr; gap: 3px; }
   .meeting-item-actions { flex-wrap: wrap; }
 }
 @media (max-width: 360px) {

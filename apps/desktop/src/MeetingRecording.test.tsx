@@ -8,6 +8,7 @@ const apiMocks = vi.hoisted(() => ({
   listMeetingRecordings: vi.fn(), deleteMeetingRecording: vi.fn(), meetingPlaybackSource: vi.fn(),
   getMeetingTranscript: vi.fn(), startMeetingTranscription: vi.fn(),
   getMeetingNotes: vi.fn(), startMeetingNotes: vi.fn(),
+  askMeeting: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => false, invoke: vi.fn() }));
 vi.mock("./api", () => ({ api: apiMocks }));
@@ -31,6 +32,7 @@ beforeEach(() => {
   apiMocks.meetingPlaybackSource.mockResolvedValue({ kind: "file", path: "/safe/meetings/local-1/playback.wav" });
   apiMocks.getMeetingTranscript.mockResolvedValue({ state: "notStarted", segments: [], error: null });
   apiMocks.getMeetingNotes.mockResolvedValue({ state: "notStarted", summary: [], decisions: [], actionItems: [], error: null });
+  apiMocks.askMeeting.mockResolvedValue({ status: "insufficient", citations: [] });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
@@ -42,6 +44,10 @@ function button(label: string) {
 }
 async function click(label: string) { await act(async () => { button(label).click(); }); }
 async function render(helpOpen = false) { await act(async () => root.render(<I18nProvider><MeetingRecording helpOpen={helpOpen} /></I18nProvider>)); }
+function setInput(node: HTMLInputElement, value: string) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(node, value);
+  node.dispatchEvent(new Event("input", { bubbles: true }));
+}
 
 describe("MeetingRecording", () => {
   it("starts only after an explicit action with the ready, selected sources and offers Stop", async () => {
@@ -196,5 +202,90 @@ describe("MeetingRecording", () => {
     expect(entries[2]!.getAttribute("aria-label")).toContain("Play passage from You at 0:05");
     expect(host.textContent).toContain("Owner: Ana");
     expect(host.textContent).toContain("Due: 2026-01-04");
+  });
+
+  it("asks only on explicit submission and renders every answer citation as an audio passage control", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    apiMocks.askMeeting.mockResolvedValue({ status: "answered", answer: "The draft is due Friday.", citations: [
+      { segmentIndex: 0, source: "you", startMs: 1_250, endMs: 2_000, text: "I will send the draft Friday." },
+      { segmentIndex: 1, source: "remote", startMs: 3_000, endMs: 4_000, text: "Friday works for me." },
+    ] });
+    await render(); await click("Ask");
+    const question = host.querySelector<HTMLInputElement>("input[type=text]")!;
+    await act(async () => { setInput(question, "When is the draft due?"); });
+    await click("Ask question");
+    expect(apiMocks.askMeeting).toHaveBeenCalledWith({ id: "local-1", question: "When is the draft due?" });
+    expect(host.textContent).toContain("The draft is due Friday.");
+    const citations = [...host.querySelectorAll<HTMLButtonElement>(".meeting-citation")];
+    expect(citations).toHaveLength(2);
+    expect(citations[1]!.getAttribute("aria-label")).toContain("Play passage from Remote at 0:03");
+    await act(async () => citations[1]!.click());
+    const player = host.querySelector("audio")!;
+    await act(async () => { player.dispatchEvent(new Event("loadedmetadata")); player.dispatchEvent(new Event("seeked")); });
+    expect(player.currentTime).toBeCloseTo(3);
+    expect(citations[1]!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("discards stale answers after an edit and permits a new question", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    let resolveFirst!: (value: { status: "answered"; answer: string; citations: [] }) => void;
+    apiMocks.askMeeting.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }));
+    apiMocks.askMeeting.mockResolvedValueOnce({ status: "answered", answer: "Fresh answer", citations: [] });
+    await render(); await click("Ask");
+    const question = host.querySelector<HTMLInputElement>("input[type=text]")!;
+    await act(async () => { setInput(question, "First question"); });
+    await click("Ask question");
+    await act(async () => { setInput(question, "Second question"); resolveFirst({ status: "answered", answer: "Stale answer", citations: [] }); });
+    expect(host.textContent).not.toContain("Stale answer");
+    await click("Ask question");
+    expect(apiMocks.askMeeting).toHaveBeenLastCalledWith({ id: "local-1", question: "Second question" });
+    expect(host.textContent).toContain("Fresh answer");
+  });
+
+  it("shows transcript recovery for unavailable questions and retries actionable errors", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    apiMocks.askMeeting.mockRejectedValueOnce({ code: "transcriptUnavailable" }).mockRejectedValueOnce({ code: "serviceUnavailable" });
+    apiMocks.startMeetingTranscription.mockResolvedValue({ state: "processing", segments: [], error: null });
+    await render(); await click("Ask");
+    const question = host.querySelector<HTMLInputElement>("input[type=text]")!;
+    await act(async () => { setInput(question, "What did we decide?"); });
+    await click("Ask question");
+    expect(host.textContent).toContain("A saved transcript is required");
+    await click("Try again");
+    expect(host.textContent).toContain("local Ollama question service is unavailable");
+    await click("Try again");
+    expect(apiMocks.askMeeting).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not retry a transcript that exceeds the local Ask limit and offers its transcript instead", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    apiMocks.askMeeting.mockRejectedValueOnce({ code: "transcriptTooLarge" });
+    await render(); await click("Transcript"); await click("Ask");
+    const question = host.querySelector<HTMLInputElement>("input[type=text]")!;
+    await act(async () => { setInput(question, "What did we decide?"); });
+    await click("Ask question");
+    expect(host.textContent).toContain("This transcript is too long for local Ask");
+    expect([...host.querySelectorAll("button")].some((node) => node.textContent === "Try again")).toBe(false);
+    const openTranscript = host.querySelector<HTMLButtonElement>(".meeting-ask .meeting-error button")!;
+    await act(async () => openTranscript.click());
+    expect(host.textContent).toContain("No speech was found in this recording.");
+  });
+
+  it("renders an exact extractive answer once as its labelled, playable passage", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    apiMocks.askMeeting.mockResolvedValue({ status: "answered", answer: "You · 0:01 Send the proposal on Friday.", citations: [
+      { segmentIndex: 0, source: "you", startMs: 1_250, endMs: 2_000, text: "Send the proposal on Friday." },
+    ] });
+    await render(); await click("Ask");
+    const question = host.querySelector<HTMLInputElement>("input[type=text]")!;
+    await act(async () => { setInput(question, "When should we send the proposal?"); });
+    await click("Ask question");
+    expect(host.textContent!.match(/Send the proposal on Friday\./g)).toHaveLength(1);
+    expect(host.querySelector(".meeting-citations")?.getAttribute("aria-label")).toBe("Answer");
+    const passage = host.querySelector<HTMLButtonElement>(".meeting-citation")!;
+    await act(async () => passage.click());
+    const player = host.querySelector("audio")!;
+    await act(async () => { player.dispatchEvent(new Event("loadedmetadata")); player.dispatchEvent(new Event("seeked")); });
+    expect(player.currentTime).toBeCloseTo(1.25);
   });
 });

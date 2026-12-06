@@ -23,6 +23,7 @@
     "allow-start-meeting-transcription",
     "allow-get-meeting-transcript",
     "allow-get-meeting-notes",
+    "allow-ask-meeting",
     "allow-start-meeting-notes",
     "allow-delete-meeting-recording",
     "allow-meeting-playback-source",
