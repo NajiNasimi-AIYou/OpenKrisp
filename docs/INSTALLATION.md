@@ -263,6 +263,58 @@ line. Otherwise make the variables part of the desktop-launch environment. The
 overrides are optional when the native CLI location and default model path are
 used.
 
+## Local meeting notes
+
+Meeting notes are optional and generated only when you ask for them. First create
+a transcript for a saved recording. Then open **Notes** in that recording's row
+and select **Generate notes**. The result has **Summary**, **Decisions**, and
+**Action items** sections; select an item to play the corresponding recorded
+passage.
+
+OpenKrisp uses an Ollama server running on the same computer, at its default
+loopback address `127.0.0.1:11434`. The app sends the transcript only to that
+local service. It does not upload recordings or transcripts, call remote/cloud
+models, or create/send tasks in another service.
+
+### Install Ollama and the default model
+
+Install Ollama by following its upstream instructions for
+[macOS](https://github.com/ollama/ollama#macos) or
+[Linux](https://github.com/ollama/ollama#linux). Start the Ollama app/service if
+it is not already running, then download the default local model once:
+
+```sh
+ollama pull qwen2.5:3b
+```
+
+The download is about 1.9 GB. The model remains in Ollama's local model store;
+consult the upstream [Qwen2.5 model page](https://ollama.com/library/qwen2.5:3b)
+for its current size and requirements. After the model is available, quit and
+reopen OpenKrisp if it was already running.
+
+### Use another installed local model
+
+`qwen2.5:3b` is the default. To use a different model that is already installed
+in your local Ollama instance, set `OPENKRISP_NOTES_MODEL` before starting
+OpenKrisp:
+
+```sh
+OPENKRISP_NOTES_MODEL=your-installed-model \
+/Applications/OpenKrisp.app/Contents/MacOS/openkrisp-desktop
+```
+
+For an installed Linux package, use `/usr/bin/openkrisp-desktop` in the last
+line. Otherwise make the variable part of the desktop-launch environment. This
+variable selects only a model served by local Ollama; it does not configure a
+remote provider or an endpoint.
+
+If notes generation says that Ollama is unavailable, start Ollama and confirm
+that `ollama list` shows the selected model. If it says the model is missing, run
+the `ollama pull` command above (or pull the model named by
+`OPENKRISP_NOTES_MODEL`) and try again. The upstream
+[Ollama documentation](https://docs.ollama.com/) has additional platform and
+service troubleshooting.
+
 ## Verification and remaining acceptance
 
 Automated checks cover corrupted download rejection, fresh/upgrade/repaired driver selection,

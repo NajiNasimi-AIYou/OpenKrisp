@@ -95,6 +95,20 @@ its row in the saved-recordings list, select
 label (**You**, **Remote**, or both). Once ready, select a timestamped segment
 to play only that passage. Transcript creation is opt-in for each recording.
 
+## Local meeting notes (optional)
+
+After a saved recording has a ready transcript, open **Notes** on its row and
+select **Generate notes**. OpenKrisp creates a concise **Summary**, **Decisions**,
+and **Action items** from that local transcript. Select any item in those sections
+to play the matching passage of the recording.
+
+Notes are an opt-in, on-demand action. They require a local
+[Ollama](https://ollama.com/) installation and the `qwen2.5:3b` model; see the
+[local meeting-notes setup](docs/INSTALLATION.md#local-meeting-notes). OpenKrisp
+connects only to Ollama's local default address, `127.0.0.1:11434`. It does not
+upload recordings or transcripts, use a remote/cloud model, or send action items
+to a task service. You review and act on any generated notes yourself.
+
 ## Need help?
 
 Open **Help** in OpenKrisp for connection instructions and **Refresh devices**.
