@@ -109,6 +109,30 @@ pub async fn get_meeting_transcript(
 }
 
 #[tauri::command]
+pub async fn get_meeting_notes(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::meeting::MeetingNotes, ApiError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.notes(&id))
+        .await
+        .map_err(|error| ApiError::internal(format!("Notes task failed: {error}")))?
+        .map_err(|error| ApiError::invalid_configuration(format!("Notes are unavailable: {error}")))
+}
+
+#[tauri::command]
+pub async fn start_meeting_notes(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<crate::meeting::MeetingNotes, ApiError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.start_notes(&id))
+        .await
+        .map_err(|error| ApiError::internal(format!("Notes task failed: {error}")))?
+        .map_err(|error| ApiError::invalid_configuration(format!("Could not start notes: {error}")))
+}
+
+#[tauri::command]
 pub async fn delete_meeting_recording(
     id: String,
     state: State<'_, AppState>,

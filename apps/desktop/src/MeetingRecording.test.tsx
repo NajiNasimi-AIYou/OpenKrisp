@@ -7,6 +7,7 @@ const apiMocks = vi.hoisted(() => ({
   getMeetingRecordingStatus: vi.fn(), startMeetingRecording: vi.fn(), stopMeetingRecording: vi.fn(),
   listMeetingRecordings: vi.fn(), deleteMeetingRecording: vi.fn(), meetingPlaybackSource: vi.fn(),
   getMeetingTranscript: vi.fn(), startMeetingTranscription: vi.fn(),
+  getMeetingNotes: vi.fn(), startMeetingNotes: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => false, invoke: vi.fn() }));
 vi.mock("./api", () => ({ api: apiMocks }));
@@ -29,6 +30,7 @@ beforeEach(() => {
   apiMocks.stopMeetingRecording.mockResolvedValue({ ...ready, phase: "finalizing" });
   apiMocks.meetingPlaybackSource.mockResolvedValue({ kind: "file", path: "/safe/meetings/local-1/playback.wav" });
   apiMocks.getMeetingTranscript.mockResolvedValue({ state: "notStarted", segments: [], error: null });
+  apiMocks.getMeetingNotes.mockResolvedValue({ state: "notStarted", summary: [], decisions: [], actionItems: [], error: null });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
@@ -163,5 +165,36 @@ describe("MeetingRecording", () => {
     await click("Transcript");
     expect(apiMocks.getMeetingTranscript).toHaveBeenCalledTimes(3);
     vi.useRealTimers();
+  });
+
+  it("loads persisted notes only on disclosure and generates them explicitly", async () => {
+    apiMocks.startMeetingNotes.mockResolvedValue({ state: "processing", summary: [], decisions: [], actionItems: [], error: null });
+    await render();
+    expect(apiMocks.getMeetingNotes).not.toHaveBeenCalled();
+    await click("Notes");
+    expect(apiMocks.getMeetingNotes).toHaveBeenCalledWith("local-1");
+    await click("Generate notes");
+    expect(apiMocks.startMeetingNotes).toHaveBeenCalledWith("local-1");
+  });
+
+  it("plays every note category from its own source time", async () => {
+    apiMocks.getMeetingNotes.mockResolvedValue({ state: "ready", error: null,
+      summary: [{ text: "Shared timeline", segmentIndex: 0, source: "you", startMs: 1_250, endMs: 2_000, owner: null, dueDate: null }],
+      decisions: [{ text: "Use local notes", segmentIndex: 1, source: "remote", startMs: 3_000, endMs: 4_000, owner: null, dueDate: null }],
+      actionItems: [{ text: "Send draft", segmentIndex: 2, source: "you", startMs: 5_500, endMs: 7_000, owner: "Ana", dueDate: "2026-01-04" }],
+    });
+    await render(); await click("Notes");
+    const entries = [...host.querySelectorAll<HTMLButtonElement>(".meeting-note-item")];
+    expect(entries).toHaveLength(3);
+    for (const [index, expectedStart] of [1.25, 3, 5.5].entries()) {
+      await act(async () => entries[index]!.click());
+      const player = host.querySelector("audio")!;
+      await act(async () => { player.dispatchEvent(new Event("loadedmetadata")); player.dispatchEvent(new Event("seeked")); });
+      expect(player.currentTime).toBeCloseTo(expectedStart);
+    }
+    expect(entries[2]!.getAttribute("aria-label")).toContain("Send draft");
+    expect(entries[2]!.getAttribute("aria-label")).toContain("Play passage from You at 0:05");
+    expect(host.textContent).toContain("Owner: Ana");
+    expect(host.textContent).toContain("Due: 2026-01-04");
   });
 });
