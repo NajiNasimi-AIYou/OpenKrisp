@@ -13,6 +13,14 @@ describe("route drafts and saved preferences", () => {
     expect(draftFromRoute({ ...route, config: { ...route.config, echoCancellation: false } })?.echoCancellation).toBe(false);
     expect(requestFromDraft({ ...defaultDraft("incoming"), echoCancellation: true }).echoCancellation).toBe(false);
   });
+  it("persists Keep my voice only for microphone starts and restores its actual route state", () => {
+    const enabled = { ...defaultDraft("microphone"), targetSpeakerIsolation: true };
+    expect(defaultDraft("microphone").targetSpeakerIsolation).toBe(false);
+    expect(preferencesFromDraft(enabled).targetSpeakerIsolation).toBe(true);
+    expect(requestFromDraft(enabled).targetSpeakerIsolation).toBe(true);
+    expect(requestFromDraft({ ...defaultDraft("incoming"), targetSpeakerIsolation: true }).targetSpeakerIsolation).toBe(false);
+    expect(draftFromRoute({ ...route, config: { ...route.config, targetSpeakerIsolation: true } })?.targetSpeakerIsolation).toBe(true);
+  });
   it("preserves the physical output while retiring saved tuning and bypass in the desktop", () => {
     const draft = { ...defaultDraft("incoming"), inputId: "loop:explicit", outputId: "output:missing", targetLatencyMs: 65,
       denoise: { enabled: false, attenuationLimitDb: 18.5, postFilterEnabled: true } };

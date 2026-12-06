@@ -63,10 +63,16 @@ pub(super) struct ModelStage {
     pub(super) priority_pressure: Arc<AtomicBool>,
     pub(super) inference_suspended: bool,
     pub(super) dry_model_frame: Vec<f32>,
+    /// Reusable pre-DFN isolation buffer. When enabled, both wet and dry paths consume it.
+    pub(super) isolated_model_frame: Vec<f32>,
     pub(super) mixed_model_frame: Vec<f32>,
     pub(super) resampled_output: Vec<f32>,
     pub(super) mapped_output: Vec<f32>,
     pub(super) output_channels: usize,
+    /// Starts before readiness and filters the echo-cancelled input to both DFN and dry delay.
+    pub(super) target_speaker_isolation: Option<crate::voxlock::VoxLockStage>,
+    pub(super) output_sample_rate_hz: u32,
+    pub(super) voxlock_unpaced: bool,
     pub(super) bypassed: bool,
     pub(super) denoise_enabled: bool,
     pub(super) model_deadline: Duration,
@@ -103,6 +109,16 @@ impl PipelineGraph {
         if config.output_target_fill_frames == 0 {
             return Err(WorkerError::ZeroOutputFillTarget);
         }
+        if config.incoming && config.target_speaker_isolation {
+            return Err(WorkerError::InvalidTargetSpeakerIsolation);
+        }
+        if config.target_speaker_isolation
+            && (descriptor.channels.get() != 1
+                || descriptor.sample_rate_hz.get() != 48_000
+                || descriptor.frame_samples_per_channel != 480)
+        {
+            return Err(WorkerError::InvalidTargetSpeakerIsolation);
+        }
         if config.output_target_fill_frames > output_capacity_frames {
             return Err(WorkerError::OutputFillTargetExceedsCapacity {
                 target_frames: config.output_target_fill_frames,
@@ -133,6 +149,10 @@ impl PipelineGraph {
         let crossfade_frames =
             ((u64::from(descriptor.sample_rate_hz.get()) * u64::from(config.crossfade_ms)) / 1_000)
                 .max(1) as usize;
+        let model_deadline = frames_duration(
+            descriptor.frame_samples_per_channel,
+            descriptor.sample_rate_hz.get(),
+        );
         let initial_target = if config.initially_bypassed || !config.denoise_enabled {
             audio_dsp::CrossfadeTarget::Dry
         } else {
@@ -211,6 +231,7 @@ impl PipelineGraph {
                 priority_pressure: config.priority_pressure.clone(),
                 inference_suspended: false,
                 dry_model_frame: vec![0.0; model_samples],
+                isolated_model_frame: vec![0.0; model_samples],
                 mixed_model_frame: vec![0.0; model_samples],
                 resampled_output: vec![
                     0.0;
@@ -219,12 +240,12 @@ impl PipelineGraph {
                 ],
                 mapped_output: vec![0.0; mapped_output_samples],
                 output_channels: config.output_format.channels.as_usize(),
+                target_speaker_isolation: None,
+                output_sample_rate_hz: config.output_format.sample_rate_hz.get(),
+                voxlock_unpaced: config.voxlock_unpaced,
                 bypassed: config.initially_bypassed,
                 denoise_enabled: config.denoise_enabled,
-                model_deadline: frames_duration(
-                    descriptor.frame_samples_per_channel,
-                    descriptor.sample_rate_hz.get(),
-                ),
+                model_deadline,
                 inference_history: InferenceHistory::default(),
                 drift_controller: DriftController::new(DriftControllerConfig::for_target(
                     config.output_target_fill_frames,
@@ -232,6 +253,18 @@ impl PipelineGraph {
                 overload_guard: OverloadGuard::default(),
             },
         })
+    }
+
+    /// This runs only on the worker owner before it reports ready, so callbacks never create or
+    /// communicate with the isolation runtime.
+    pub(crate) fn start_target_speaker_isolation(
+        &mut self,
+        metrics: &RouteMetricsStore,
+    ) -> Result<(), WorkerError> {
+        let stage = crate::voxlock::VoxLockStage::start().map_err(WorkerError::VoxLock)?;
+        metrics.add_fixed_latency(stage.latency());
+        self.model.target_speaker_isolation = Some(stage);
+        Ok(())
     }
 
     /// Runs one bounded worker iteration, with the same discontinuity policy as production.
@@ -258,7 +291,7 @@ impl PipelineGraph {
         if next_input_discontinuities != self.progress.input_discontinuities
             || next_output_discontinuities != self.progress.output_discontinuities
         {
-            self.reset_after_discontinuity(reducer, metrics);
+            self.reset_after_discontinuity(reducer, metrics)?;
             #[cfg(feature = "aec-prototype")]
             {
                 self.progress.timed_fresh = true;
@@ -286,7 +319,7 @@ impl PipelineGraph {
                 return Ok(true);
             }
             if block.discontinuity && !self.progress.timed_fresh {
-                self.reset_after_discontinuity(reducer, metrics);
+                self.reset_after_discontinuity(reducer, metrics)?;
                 // Native reset may be slow. Revoke this block and everything captured
                 // during reset, then accept the next fresh block without resetting twice.
                 reader.control().discontinue();
@@ -332,8 +365,12 @@ impl PipelineGraph {
         self.model.clock = ProcessingClock::Simulated(cost);
     }
 
-    pub(crate) fn reset<R: NoiseReducer>(&mut self, reducer: &mut R, metrics: &RouteMetricsStore) {
-        self.reset_after_discontinuity(reducer, metrics);
+    pub(crate) fn reset<R: NoiseReducer>(
+        &mut self,
+        reducer: &mut R,
+        metrics: &RouteMetricsStore,
+    ) -> Result<(), WorkerError> {
+        self.reset_after_discontinuity(reducer, metrics)
     }
 
     pub(super) fn run<R: NoiseReducer>(
@@ -453,7 +490,7 @@ impl PipelineGraph {
         &mut self,
         reducer: &mut R,
         metrics: &RouteMetricsStore,
-    ) {
+    ) -> Result<(), WorkerError> {
         self.input_resampler.reset();
         #[cfg(feature = "aec-prototype")]
         if let Some(aec) = &mut self.model.aec {
@@ -463,6 +500,9 @@ impl PipelineGraph {
         self.model.dry_delay.reset();
         self.model.output_resampler.reset();
         self.model.drift_controller.reset();
+        if let Some(stage) = &mut self.model.target_speaker_isolation {
+            stage.reset().map_err(WorkerError::VoxLock)?;
+        }
         metrics.record_drift_correction(0);
         self.model
             .crossfade
@@ -473,7 +513,7 @@ impl PipelineGraph {
                 || self.model.priority_pressure.load(Ordering::Acquire))
         {
             self.model.inference_suspended = true;
-            return;
+            return Ok(());
         }
         if reset_reducer(reducer, metrics, self.model.clock) {
             self.model.inference_suspended = false;
@@ -481,6 +521,7 @@ impl PipelineGraph {
             self.model.overload_guard.enter_degraded();
             metrics.set_degraded(true);
         }
+        Ok(())
     }
 }
 
@@ -524,6 +565,11 @@ impl ModelStage {
         };
         #[cfg(not(feature = "aec-prototype"))]
         let aec_elapsed = Duration::ZERO;
+        // Start after AEC; its separately measured duration is added exactly once below.
+        let isolation_started = self
+            .target_speaker_isolation
+            .as_ref()
+            .map(|_| self.clock.start());
         let Self {
             clock,
             #[cfg(feature = "aec-prototype")]
@@ -542,10 +588,14 @@ impl ModelStage {
             priority_pressure,
             inference_suspended,
             dry_model_frame,
+            isolated_model_frame,
             mixed_model_frame,
             resampled_output,
             mapped_output,
             output_channels,
+            target_speaker_isolation,
+            output_sample_rate_hz,
+            voxlock_unpaced,
             bypassed,
             denoise_enabled,
             model_deadline,
@@ -559,16 +609,37 @@ impl ModelStage {
             *denoise_enabled,
             *model_deadline,
         );
+        // Target-speaker isolation is deliberately upstream of both DFN and the aligned dry
+        // delay: bypassing noise removal must never reintroduce the unisolated microphone.
+        let model_input = if let Some(stage) = target_speaker_isolation {
+            isolated_model_frame.copy_from_slice(model_input);
+            if *voxlock_unpaced {
+                stage
+                    .process_with_budget(isolated_model_frame, Duration::from_millis(250))
+                    .map_err(WorkerError::VoxLock)?;
+            } else {
+                let live_budget =
+                    frames_duration(metrics.output_fill_frames(), *output_sample_rate_hz)
+                        .clamp(Duration::from_millis(2), Duration::from_millis(75));
+                stage
+                    .process_with_budget(isolated_model_frame, live_budget)
+                    .map_err(WorkerError::VoxLock)?;
+            }
+            isolated_model_frame.as_slice()
+        } else {
+            model_input
+        };
         dry_delay.process(model_input, dry_model_frame)?;
         let priority_yield = *incoming && priority_pressure.load(Ordering::Acquire);
         let suspended = *incoming && (bypassed || !denoise_enabled || priority_yield);
+        let model_attempted = !suspended && overload_guard.should_process_model();
         metrics.set_degraded(priority_yield || overload_guard.is_degraded());
         if suspended {
             *inference_suspended = true;
             metrics.record_skipped_inference();
             wet_model_frame.copy_from_slice(dry_model_frame);
             crossfade.set_target(audio_dsp::CrossfadeTarget::Dry);
-        } else if overload_guard.should_process_model() {
+        } else if model_attempted {
             // Only the first frame of a contiguous recovery trial needs a reset.
             // Reset cost is observable separately; subsequent inference deadlines measure live work.
             let needs_reset = overload_guard.take_reset_request() | *inference_suspended;
@@ -583,7 +654,7 @@ impl ModelStage {
                 wet_model_frame.copy_from_slice(dry_model_frame);
                 crossfade.set_target(audio_dsp::CrossfadeTarget::Dry);
             } else {
-                let started = clock.start();
+                let started = isolation_started.unwrap_or_else(|| (*clock).start());
                 let frames = model_input.len() / *model_channels;
                 for (frame, samples) in model_input.chunks_exact(*model_channels).enumerate() {
                     for (channel, sample) in samples.iter().enumerate() {
@@ -599,11 +670,11 @@ impl ModelStage {
                         *sample = planar_output[channel * frames + frame];
                     }
                 }
-                let elapsed = match clock {
-                    ProcessingClock::Wall => clock.elapsed(started).saturating_add(aec_elapsed),
+                let elapsed = match *clock {
+                    ProcessingClock::Wall => (*clock).elapsed(started).saturating_add(aec_elapsed),
                     // Injected cost describes the entire AEC + denoiser attempt. Real native
                     // AEC work still executes, but host scheduling cannot change this clock.
-                    ProcessingClock::Simulated(_) => clock.elapsed(started),
+                    ProcessingClock::Simulated(_) => (*clock).elapsed(started),
                 };
                 let model_failed = model_result.is_err();
                 let (p95_us, p99_us) = inference_history.record(elapsed);
@@ -632,6 +703,25 @@ impl ModelStage {
             metrics.record_skipped_inference();
             wet_model_frame.copy_from_slice(dry_model_frame);
             crossfade.set_target(audio_dsp::CrossfadeTarget::Dry);
+        }
+
+        // VoxLock remains mandatory when DFN inference is bypassed or degraded. Account for its
+        // wall time and deadline pressure so the worker cannot silently hide a late helper behind
+        // the dry path. Ordinary routes preserve their historical accounting behavior.
+        if isolation_started.is_some() && !model_attempted {
+            let elapsed = match *clock {
+                ProcessingClock::Wall => (*clock)
+                    .elapsed(isolation_started.flatten())
+                    .saturating_add(aec_elapsed),
+                ProcessingClock::Simulated(_) => (*clock).elapsed(isolation_started.flatten()),
+            };
+            let (p95_us, p99_us) = inference_history.record(elapsed);
+            metrics.record_inference(elapsed, model_deadline, p95_us, p99_us);
+            match overload_guard.record_attempt(elapsed > model_deadline) {
+                OverloadTransition::EnteredDegraded => metrics.set_degraded(true),
+                OverloadTransition::ExitedDegraded => metrics.set_degraded(false),
+                OverloadTransition::None => {}
+            }
         }
 
         crossfade.process(dry_model_frame, wet_model_frame, mixed_model_frame)?;

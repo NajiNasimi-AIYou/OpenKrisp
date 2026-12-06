@@ -682,6 +682,7 @@ fn route_config() -> RouteConfig {
             DeviceId::new("fake:output").expect("valid output ID"),
         ),
         echo_cancellation: false,
+        target_speaker_isolation: false,
         processing_mode: ProcessingMode::SpeechDenoise,
         target_latency_ms: NonZeroU16::new(40).expect("non-zero latency"),
         denoise: DenoiseSettings::default(),
@@ -694,6 +695,7 @@ fn start_request() -> Value {
         "sourceDeviceId": "fake:input",
         "destinationDeviceId": "fake:output",
         "mode": "speech_denoise",
+        "targetSpeakerIsolation": false,
         "targetLatencyMs": 40,
         "denoise": denoise_json(24.0)
     })

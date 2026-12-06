@@ -162,6 +162,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         source: SourceEndpoint::SystemLoopback(LoopbackEndpointId::new("macos:openkrisp-speaker")?),
         destination: DestinationEndpoint::PhysicalOutput(output_id.clone()),
         echo_cancellation: false,
+        target_speaker_isolation: false,
         processing_mode: ProcessingMode::AlignedBypass,
         target_latency_ms: NonZeroU16::new(40).expect("nonzero constant"),
         denoise: DenoiseSettings::default(),

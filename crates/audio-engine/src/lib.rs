@@ -22,6 +22,7 @@ mod simulation;
 mod snapshot_store;
 mod state_machine;
 mod transport;
+mod voxlock;
 mod worker;
 
 pub use alignment::{AudioClockTracker, DuplexDelayEstimate, DuplexDelayTracker};

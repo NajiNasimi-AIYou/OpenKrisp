@@ -38,6 +38,7 @@ fn request() -> RouteConfig {
             VirtualEndpointId::new("macos:openkrisp-microphone").expect("ID"),
         ),
         echo_cancellation: false,
+        target_speaker_isolation: false,
         processing_mode: ProcessingMode::SpeechDenoise,
         target_latency_ms: NonZeroU16::new(40).expect("latency"),
         denoise: DenoiseSettings::default(),

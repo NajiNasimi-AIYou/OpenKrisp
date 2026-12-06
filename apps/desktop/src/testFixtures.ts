@@ -60,6 +60,7 @@ export const route: RouteSnapshot = {
     destination: { physicalOutput: "fake:output" },
     processingMode: "speech_denoise",
     echoCancellation: true,
+    targetSpeakerIsolation: false,
     targetLatencyMs: 40,
     denoise: {
       enabled: true,

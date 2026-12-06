@@ -19,6 +19,7 @@ export default {
           "mode": "speech_denoise",
           "routeId": "desktop-monitor",
           "sourceDeviceId": "fake:input",
+          "targetSpeakerIsolation": false,
           "targetLatencyMs": 40
         }
       }
@@ -152,6 +153,7 @@ export default {
         },
         "destinationKind": "physical_output",
         "echoCancellation": false,
+        "targetSpeakerIsolation": false,
         "inputId": "",
         "mode": "aligned_bypass",
         "outputId": "",
@@ -165,6 +167,7 @@ export default {
         },
         "destinationKind": "virtual_microphone",
         "echoCancellation": true,
+        "targetSpeakerIsolation": false,
         "inputId": "",
         "mode": "speech_denoise",
         "outputId": "",
@@ -218,6 +221,7 @@ export default {
             "physicalOutput": "fake:output"
           },
           "echoCancellation": false,
+          "targetSpeakerIsolation": false,
           "id": "desktop-monitor",
           "processingMode": "speech_denoise",
           "source": {
@@ -337,6 +341,7 @@ export default {
             "physicalOutput": "fake:output"
           },
           "echoCancellation": false,
+          "targetSpeakerIsolation": false,
           "id": "desktop-incoming",
           "processingMode": "aligned_bypass",
           "source": {

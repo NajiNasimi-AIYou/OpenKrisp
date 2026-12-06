@@ -106,6 +106,24 @@ select:disabled { color: var(--muted); background: var(--surface); opacity: 1; }
 fieldset { display: grid; gap: 16px; border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset:disabled label { color: var(--muted); }
 .device-hint { font-size: 12px; margin-top: 7px; }
+.voice-isolation { display: grid; gap: 7px; margin: 16px 0 12px; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.voice-isolation-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.voice-isolation h3 { margin: 0; color: var(--text); font-size: 14px; }
+.voice-isolation-heading p, .voice-isolation-status, .voice-isolation-help p, .voice-isolation-help li { font-size: 12px; }
+.voice-isolation-heading p { margin-top: 2px; }
+.voice-isolation-status { color: var(--muted); }
+.voice-isolation-status.is-active { color: var(--success); }
+.toggle-control { flex: 0 0 auto; display: inline-flex; align-items: center; min-height: 28px; cursor: pointer; }
+.toggle-control input { position: absolute; inline-size: 1px; block-size: 1px; margin: -1px; clip-path: inset(50%); }
+.toggle-track { display: inline-flex; align-items: center; inline-size: 38px; block-size: 22px; padding: 2px; border: 1px solid var(--control-border); border-radius: 999px; background: var(--background); transition: background-color 160ms ease-out, border-color 160ms ease-out; }
+.toggle-track > span { inline-size: 16px; block-size: 16px; border-radius: 50%; background: var(--muted); transition: transform 160ms ease-out, background-color 160ms ease-out; }
+.toggle-control input:checked + .toggle-track { border-color: var(--accent); background: var(--accent); }
+.toggle-control input:checked + .toggle-track > span { transform: translateX(16px); background: var(--background); }
+.toggle-control input:disabled + .toggle-track { opacity: .48; }
+.toggle-control input:focus-visible + .toggle-track { outline: 3px solid var(--accent); outline-offset: 4px; }
+.voice-isolation-help { margin-top: 1px; }
+.voice-isolation-guide { margin-top: 10px; }
+.voice-isolation-guide pre { max-height: 330px; margin: 8px 0 0; overflow: auto; white-space: pre-wrap; color: var(--muted); font-family: inherit; font-size: 12px; line-height: 1.55; }
 .audio-level { display: flex; align-items: center; gap: 18px; margin: 10px 0 12px; color: var(--muted); font-size: 12px; }
 .audio-level > span { flex: 0 0 auto; }
 meter { display: block; width: 100%; height: 6px; border: 0; border-radius: 4px; background: var(--surface); appearance: none; }

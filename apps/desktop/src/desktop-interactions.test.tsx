@@ -80,11 +80,11 @@ async function reconcile(next: EngineSnapshot) {
 }
 
 describe("real desktop controls", () => {
-  it("removes engineering controls and restores keyboard focus and device choices after Help", async () => {
+  it("keeps the product voice-isolation control and restores keyboard focus and device choices after Help", async () => {
     await render();
     await change(field("Microphone"), "fake:input2");
     const mainPanel = host.querySelector('[aria-labelledby="microphone-title"]')!;
-    expect(mainPanel.querySelector('[role="switch"]')).toBeNull();
+    expect(mainPanel.querySelector('[role="switch"]')).not.toBeNull();
     const incomingPanel = host.querySelector('[aria-labelledby="speakers-title"]')!;
     expect(incomingPanel.closest("details, [hidden]")).toBeNull();
     expect(callAudioButton("Turn on OpenKrisp").closest("details, [hidden]")).toBeNull();
@@ -98,7 +98,7 @@ describe("real desktop controls", () => {
     for (const retired of ["Settings saved automatically.", "Listen to original sound", "Sound comparison", "Advanced audio", "Target latency", "Maximum reduction", "post-filter", "Use microphone for", "Inference p95", "Processing"]) {
       expect(host.textContent).not.toContain(retired);
     }
-    expect(host.querySelector('input[type="number"], input[type="checkbox"], textarea')).toBeNull();
+    expect(host.querySelector('input[type="number"], textarea')).toBeNull();
     expect(document.activeElement?.textContent).toBe("Help");
     await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
     expect(document.activeElement).toBe(button("Help"));
@@ -226,7 +226,7 @@ describe("real desktop controls", () => {
     saved.settings.incoming.mode = "aligned_bypass";
     saved.settings.incoming.denoise.enabled = false;
     await render();
-    expect(host.querySelector('[role="switch"]')).toBeNull();
+    expect(host.querySelector('.incoming-panel [role="switch"]')).toBeNull();
     const flow = host.querySelector('[aria-label="Your speakers flow"]')!;
     expect(flow.textContent).toContain("Reduces the noise");
     await click(callAudioButton("Turn on OpenKrisp"));
@@ -237,6 +237,41 @@ describe("real desktop controls", () => {
     await click(callAudioButton("Cancel start"));
     expect(mocks.stopRoute).toHaveBeenCalledExactlyOnceWith("desktop-incoming");
     expect(button("Turn on OpenKrisp").disabled).toBe(false);
+  });
+
+  it("persists Keep my voice as a next-start choice and sends it only with the microphone start", async () => {
+    await render();
+    const toggle = host.querySelector<HTMLInputElement>('#target-speaker-isolation')!;
+    await click(toggle);
+    expect(saved.settings.microphone.targetSpeakerIsolation).toBe(true);
+    expect(host.textContent).toContain("Set for next start.");
+    await click(button("Turn on OpenKrisp", host.querySelector(".microphone-panel")!));
+    expect(mocks.startRoute).toHaveBeenCalledWith(expect.objectContaining({
+      routeId: "desktop-microphone", targetSpeakerIsolation: true,
+    }));
+    expect(host.textContent).toContain("The microphone test compares noise reduction only");
+    expect(host.querySelector('.voice-isolation-guide a')).toBeNull();
+    expect(host.querySelector('.voice-isolation-guide pre')?.textContent).toContain("# Experimental voice lock");
+  });
+
+  it("attributes a failed microphone start to Keep my voice only when the failed native route used it", async () => {
+    currentSnapshot.routes = [{ ...route, state: "failed", config: { ...route.config, targetSpeakerIsolation: false } }];
+    await render();
+    expect(host.textContent).not.toContain("Your microphone stopped with Keep my voice enabled");
+    await reconcile({ ...currentSnapshot, routes: [{ ...route, state: "failed", config: { ...route.config, targetSpeakerIsolation: true } }] });
+    expect(host.textContent).toContain("Your microphone stopped with Keep my voice enabled");
+    expect(host.textContent).toContain("Turn off Keep my voice");
+  });
+
+  it("reports pending, recovering, and active Keep my voice states from the native route", async () => {
+    saved.settings.microphone.targetSpeakerIsolation = true;
+    await render();
+    await click(button("Turn on OpenKrisp", host.querySelector(".microphone-panel")!));
+    expect(host.querySelector('.voice-isolation-status')?.textContent).toBe("Preparing Keep my voice.");
+    await reconcile({ ...currentSnapshot, routes: [{ ...route, state: "recovering", config: { ...route.config, targetSpeakerIsolation: true } }] });
+    expect(host.querySelector('.voice-isolation-status')?.textContent).toBe("Keep my voice is recovering.");
+    await reconcile({ ...currentSnapshot, routes: [{ ...route, state: "running", config: { ...route.config, targetSpeakerIsolation: true } }] });
+    expect(host.querySelector('.voice-isolation-status')?.textContent).toBe("Keep my voice is active.");
   });
 
   it("clears the live level and avoids an On status after losing the connection", async () => {

@@ -30,7 +30,7 @@ describe("desktop IPC client", () => {
     const request = {
       routeId: "virtual-mic", sourceDeviceId: "coreaudio:mic",
       destinationDeviceId: "macos:openkrisp-microphone", destinationKind: "virtual_microphone" as const,
-      mode: "speech_denoise" as const, targetLatencyMs: 40, denoise,
+      mode: "speech_denoise" as const, targetLatencyMs: 40, denoise, targetSpeakerIsolation: true,
     };
     await api.startRoute(request);
     expect(tauriMocks.invoke).toHaveBeenCalledWith("start_route", { request });

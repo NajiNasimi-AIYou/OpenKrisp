@@ -197,10 +197,12 @@ dependencies = [
  "ctrlc",
  "denoise-core",
  "denoise-dfn",
+ "libc",
  "platform-routing",
  "ringbuf",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
 ]
 
