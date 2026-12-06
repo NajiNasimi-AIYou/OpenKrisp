@@ -15,6 +15,7 @@ use std::{
 use audio_engine::MeetingGap;
 use serde::{Deserialize, Serialize};
 
+use super::notes_extraction::{NoteItem, NotesError};
 use super::transcription::Segment;
 
 const HEADER_LEN: u64 = 44;
@@ -30,6 +31,8 @@ const TRANSCRIPT_STATE: &str = "transcript-state.json";
 const TRANSCRIPT_OPERATION_LOCK: &str = ".transcripts.lock";
 const TRANSCRIPT_JOB_LOCK: &str = ".transcript.job.lock";
 const TRANSCRIPTION_WORK: &str = ".transcription-work";
+const NOTES: &str = "notes.json";
+const NOTES_JOB_LOCK: &str = ".notes.job.lock";
 const WRITE_CHUNK_FRAMES: usize = 4096;
 
 #[derive(Clone)]
@@ -45,6 +48,15 @@ struct StoreInner {
     transcript_operation: Mutex<()>,
     #[cfg(test)]
     fail_next_summary: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredNotes {
+    pub summary: Vec<NoteItem>,
+    pub decisions: Vec<NoteItem>,
+    pub action_items: Vec<NoteItem>,
+    pub error: Option<NotesError>,
 }
 
 /// Information safe to pass to the renderer; it intentionally contains no path.
@@ -349,6 +361,20 @@ impl Store {
         let _operation = self.inner.transcript_operation.lock().map_err(lock_error)?;
         let _process_lock = self.transcript_operation_lock()?;
         let directory = self.finalized_directory(id)?;
+        // Retain this descriptor through removal. A competing claimer holds the same
+        // cross-process operation gate while opening it, so it cannot enter the directory
+        // after this acquisition but before removal.
+        let notes_lock = open_notes_lock(&directory, true)?;
+        match notes_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "notes job is still running",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
         cleanup_stale_transcription_work(&directory)?;
         remove_entry_contents(&directory)?;
         fs::remove_dir(directory)
@@ -386,6 +412,76 @@ impl Store {
             return Ok(None);
         }
         read_json(&path).map(Some)
+    }
+
+    pub(crate) fn notes(&self, id: &str) -> io::Result<Option<StoredNotes>> {
+        let directory = self.finalized_directory(id)?;
+        let path = directory.join(NOTES);
+        if symlink_or_missing(&path)? {
+            return Ok(None);
+        }
+        let notes: StoredNotes = read_json(&path)?;
+        validate_note_items(&directory, &notes.summary)?;
+        validate_note_items(&directory, &notes.decisions)?;
+        validate_note_items(&directory, &notes.action_items)?;
+        Ok(Some(notes))
+    }
+
+    pub(crate) fn write_notes(&self, id: &str, notes: &StoredNotes) -> io::Result<()> {
+        let _operation = self.inner.transcript_operation.lock().map_err(lock_error)?;
+        let _process_lock = self.transcript_operation_lock()?;
+        let directory = self.finalized_directory(id)?;
+        clear_stale_notes_temp(&directory)?;
+        validate_note_items(&directory, &notes.summary)?;
+        validate_note_items(&directory, &notes.decisions)?;
+        validate_note_items(&directory, &notes.action_items)?;
+        write_json_private(&directory.join(NOTES), notes)
+    }
+
+    /// Notes are generated exclusively from a nonempty saved transcript. The renderer never
+    /// provides transcript text or a path.
+    pub(crate) fn notes_input(&self, id: &str) -> io::Result<Vec<Segment>> {
+        let transcript = self
+            .transcript(id)?
+            .ok_or_else(|| invalid("transcript unavailable"))?;
+        if transcript.error.is_some() || transcript.segments.is_empty() {
+            return Err(invalid("transcript unavailable"));
+        }
+        let directory = self.finalized_directory(id)?;
+        validate_segments(&directory, &transcript.segments)?;
+        Ok(transcript.segments)
+    }
+
+    pub(crate) fn claim_notes(&self, id: &str) -> io::Result<Option<File>> {
+        let _operation = self.inner.transcript_operation.lock().map_err(lock_error)?;
+        let _process_lock = self.transcript_operation_lock()?;
+        let directory = self.finalized_directory(id)?;
+        clear_stale_notes_temp(&directory)?;
+        let file = open_notes_lock(&directory, true)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn notes_active_elsewhere(&self, id: &str) -> io::Result<bool> {
+        let _operation = self.inner.transcript_operation.lock().map_err(lock_error)?;
+        let _process_lock = self.transcript_operation_lock()?;
+        let directory = self.finalized_directory(id)?;
+        let file = match open_notes_lock(&directory, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) fn write_transcript(
@@ -908,6 +1004,69 @@ fn cleanup_stale_transcription_work(directory: &Path) -> io::Result<()> {
     }
 }
 
+/// Deletion never unlinks a meeting entry while another application instance owns its notes
+/// lock. The caller can retry after that worker publishes a terminal result or is cancelled.
+fn open_notes_lock(directory: &Path, create: bool) -> io::Result<File> {
+    let path = directory.join(NOTES_JOB_LOCK);
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("invalid notes job lock"));
+    }
+    private_file(&file)?;
+    Ok(file)
+}
+
+fn clear_stale_notes_temp(directory: &Path) -> io::Result<()> {
+    let path = directory.join(".notes.json.tmp");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(invalid("invalid notes temporary file"))
+        }
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_segments(directory: &Path, segments: &[Segment]) -> io::Result<()> {
+    let summary: MeetingSummary = read_json(&directory.join(SUMMARY))?;
+    for segment in segments {
+        let selected = match segment.source {
+            super::transcription::Source::You => summary.you,
+            super::transcription::Source::Remote => summary.remote,
+        };
+        if !selected || segment.start_ms >= segment.end_ms || segment.end_ms > summary.duration_ms {
+            return Err(invalid("invalid transcript segment timing"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_note_items(directory: &Path, items: &[NoteItem]) -> io::Result<()> {
+    let summary: MeetingSummary = read_json(&directory.join(SUMMARY))?;
+    for item in items {
+        let selected = match item.source {
+            super::transcription::Source::You => summary.you,
+            super::transcription::Source::Remote => summary.remote,
+        };
+        if !selected || item.start_ms >= item.end_ms || item.end_ms > summary.duration_ms {
+            return Err(invalid("invalid notes item timing"));
+        }
+    }
+    Ok(())
+}
+
 fn remove_entry_contents(directory: &Path) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
@@ -925,6 +1084,9 @@ fn remove_entry_contents(directory: &Path) -> io::Result<()> {
                     | TRANSCRIPT
                     | TRANSCRIPT_STATE
                     | TRANSCRIPT_JOB_LOCK
+                    | NOTES
+                    | NOTES_JOB_LOCK
+                    | ".notes.json.tmp"
             )
         {
             return Err(invalid("refusing unsafe meeting entry"));
@@ -1021,6 +1183,31 @@ mod tests {
 
     fn gaps() -> Vec<MeetingGap> {
         Vec::new()
+    }
+
+    fn finalized(store: &Store) -> String {
+        let mut writer = store.begin([true, false]).expect("begin meeting");
+        let id = writer.id().to_owned();
+        writer.append(&vec![[0, 0]; 48_000]).expect("seed audio");
+        writer.finish(gaps(), 0, false).expect("finalize meeting");
+        id
+    }
+
+    fn ready_notes() -> StoredNotes {
+        StoredNotes {
+            summary: vec![NoteItem {
+                text: "Launch agreed".to_owned(),
+                segment_index: 0,
+                source: super::super::transcription::Source::You,
+                start_ms: 10,
+                end_ms: 20,
+                owner: None,
+                due_date: None,
+            }],
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            error: None,
+        }
     }
 
     #[test]
@@ -1162,6 +1349,173 @@ mod tests {
                 .unwrap()
                 .len()
                 < 128
+        );
+    }
+
+    #[test]
+    fn notes_are_private_and_a_late_publish_after_delete_cannot_resurrect_them() {
+        let temp = tempfile::tempdir().expect("private store");
+        let root = temp.path().join("meetings");
+        let store = Store::new(root.clone());
+        let id = finalized(&store);
+        store.write_notes(&id, &ready_notes()).expect("write notes");
+        assert_eq!(
+            store
+                .notes(&id)
+                .expect("read notes")
+                .expect("notes")
+                .summary[0]
+                .text,
+            "Launch agreed"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(root.join(&id)).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            assert_eq!(
+                fs::metadata(root.join(&id).join(NOTES))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+        store.delete(&id).expect("delete entry");
+        assert!(store.write_notes(&id, &ready_notes()).is_err());
+        assert!(store.notes(&id).is_err());
+        assert!(!root.join(id).exists());
+    }
+
+    #[test]
+    fn notes_claim_is_cross_instance_and_blocks_delete_until_released() {
+        let temp = tempfile::tempdir().expect("private store");
+        let root = temp.path().join("meetings");
+        let first = Store::new(root.clone());
+        let id = finalized(&first);
+        let claim = first.claim_notes(&id).expect("claim notes").expect("claim");
+        let second = Store::new(root);
+        assert!(second.claim_notes(&id).expect("competing claim").is_none());
+        assert_eq!(
+            second
+                .delete(&id)
+                .expect_err("active notes prevent delete")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(claim);
+        second.delete(&id).expect("delete after release");
+        assert!(first.write_notes(&id, &ready_notes()).is_err());
+    }
+
+    #[test]
+    fn notes_lock_symlink_is_rejected_without_following_it() {
+        let temp = tempfile::tempdir().expect("private store");
+        let store = Store::new(temp.path().join("meetings"));
+        let id = finalized(&store);
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("outside-lock");
+            fs::write(&target, b"unchanged").expect("outside file");
+            std::os::unix::fs::symlink(
+                &target,
+                temp.path().join("meetings").join(&id).join(NOTES_JOB_LOCK),
+            )
+            .expect("unsafe symlink");
+            assert!(store.claim_notes(&id).is_err());
+            assert!(store.notes_active_elsewhere(&id).is_err());
+            assert_eq!(fs::read(target).expect("outside remains"), b"unchanged");
+        }
+    }
+
+    #[test]
+    fn deleting_missing_or_already_deleted_meeting_is_safe() {
+        let temp = tempfile::tempdir().expect("private store");
+        let store = Store::new(temp.path().join("meetings"));
+        let id = finalized(&store);
+        store.delete(&id).expect("first delete");
+        assert!(store.delete(&id).is_err());
+    }
+
+    #[test]
+    fn stale_notes_temp_is_reclaimed_for_retry_and_delete() {
+        let temp = tempfile::tempdir().expect("private store");
+        let root = temp.path().join("meetings");
+        let store = Store::new(root.clone());
+        let id = finalized(&store);
+        let temporary = root.join(&id).join(".notes.json.tmp");
+        fs::write(&temporary, b"crash residue").expect("write residue");
+        store
+            .write_notes(&id, &ready_notes())
+            .expect("retry notes write");
+        assert!(!temporary.exists(), "retry removes stale temp");
+        fs::write(&temporary, b"crash residue").expect("write residue");
+        store.delete(&id).expect("delete with residue");
+        assert!(!root.join(id).exists());
+    }
+
+    #[test]
+    fn corrupted_persisted_note_sidecar_is_rejected_before_playback_metadata_is_exposed() {
+        let temp = tempfile::tempdir().expect("private store");
+        let root = temp.path().join("meetings");
+        let store = Store::new(root.clone());
+        let id = finalized(&store);
+        let corrupt = StoredNotes {
+            summary: vec![NoteItem {
+                text: "bad timing".to_owned(),
+                segment_index: 0,
+                source: super::super::transcription::Source::Remote,
+                start_ms: 999,
+                end_ms: 1_001,
+                owner: None,
+                due_date: None,
+            }],
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            error: None,
+        };
+        fs::write(
+            root.join(&id).join(NOTES),
+            serde_json::to_vec(&corrupt).expect("serialize corrupt sidecar"),
+        )
+        .expect("inject corrupt sidecar");
+        assert!(store.notes(&id).is_err());
+    }
+
+    #[test]
+    fn valid_legacy_recovered_duration_accepts_bounded_saved_transcript() {
+        let temp = tempfile::tempdir().expect("private store");
+        let root = temp.path().join("meetings");
+        let store = Store::new(root.clone());
+        let mut writer = store.begin([true, false]).expect("begin meeting");
+        let id = writer.id().to_owned();
+        writer.append(&vec![[0, 0]; 48_000]).expect("seed audio");
+        drop(writer);
+        let reopened = Store::new(root);
+        reopened.recover().expect("recover legacy entry");
+        reopened
+            .write_transcript(
+                &id,
+                &StoredTranscript {
+                    segments: vec![Segment {
+                        source: super::super::transcription::Source::You,
+                        start_ms: 0,
+                        end_ms: 1_000,
+                        text: "bounded legacy segment".to_owned(),
+                    }],
+                    error: None,
+                },
+            )
+            .expect("write legacy transcript");
+        assert_eq!(
+            reopened
+                .notes_input(&id)
+                .expect("bounded legacy input")
+                .len(),
+            1
         );
     }
 

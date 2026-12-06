@@ -43,6 +43,8 @@ fn with_invoke_handler<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::
         commands::list_meeting_recordings,
         commands::start_meeting_transcription,
         commands::get_meeting_transcript,
+        commands::get_meeting_notes,
+        commands::start_meeting_notes,
         commands::delete_meeting_recording,
         commands::meeting_playback_source,
         commands::get_engine_snapshot,

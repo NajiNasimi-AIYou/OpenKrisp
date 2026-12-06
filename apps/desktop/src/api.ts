@@ -81,6 +81,25 @@ export interface MeetingTranscript {
   error: MeetingTranscriptError;
 }
 
+export type MeetingNotesState = "notStarted" | "processing" | "ready" | "failed";
+export type MeetingNotesError = "transcriptUnavailable" | "serviceUnavailable" | "modelMissing" | "remoteModel" | "processingFailed" | "interrupted" | "notesBusy" | null;
+export interface MeetingNoteItem {
+  text: string;
+  segmentIndex: number;
+  source: "you" | "remote";
+  startMs: number;
+  endMs: number;
+  owner: string | null;
+  dueDate: string | null;
+}
+export interface MeetingNotes {
+  state: MeetingNotesState;
+  summary: MeetingNoteItem[];
+  decisions: MeetingNoteItem[];
+  actionItems: MeetingNoteItem[];
+  error: MeetingNotesError;
+}
+
 /** A native-validated, finalized recording source. Loopback URLs are local-only. */
 export type MeetingPlaybackSource =
   | { kind: "file"; path: string }
@@ -312,6 +331,8 @@ export const api = {
   meetingPlaybackSource: (id: string) => invoke<MeetingPlaybackSource>("meeting_playback_source", { id }),
   getMeetingTranscript: (id: string) => invoke<MeetingTranscript>("get_meeting_transcript", { id }),
   startMeetingTranscription: (id: string) => invoke<MeetingTranscript>("start_meeting_transcription", { id }),
+  getMeetingNotes: (id: string) => invoke<MeetingNotes>("get_meeting_notes", { id }),
+  startMeetingNotes: (id: string) => invoke<MeetingNotes>("start_meeting_notes", { id }),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

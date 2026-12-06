@@ -1,5 +1,7 @@
 //! Native-only meeting recorder.  PCM never crosses the Tauri IPC boundary.
 
+mod notes_extraction;
+mod notes_jobs;
 #[cfg(any(target_os = "linux", test))]
 mod playback;
 mod storage;
@@ -25,6 +27,7 @@ use std::{
 use audio_engine::{MeetingTimeline, RecordingLease, RecordingSources};
 use serde::Serialize;
 
+pub(crate) use notes_jobs::MeetingNotes;
 pub(crate) use storage::MeetingSummary;
 use storage::{MeetingWriter, Store};
 use transcript_jobs::TranscriptJobs;
@@ -131,6 +134,7 @@ impl StopSignal {
 pub(crate) struct MeetingService {
     store: Store,
     transcripts: TranscriptJobs,
+    notes: notes_jobs::NotesJobs,
     sources: RecordingSources,
     session: Arc<Mutex<SharedSession>>,
     lifecycle: Arc<Mutex<()>>,
@@ -151,6 +155,7 @@ impl MeetingService {
         Ok(Self {
             store,
             transcripts: TranscriptJobs::default(),
+            notes: notes_jobs::NotesJobs::default(),
             sources,
             session: Arc::new(Mutex::new(SharedSession::default())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -314,6 +319,7 @@ impl MeetingService {
     pub(crate) fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.transcripts.cancel_and_join_all();
+        self.notes.cancel_and_join_all();
         let _lifecycle = self
             .lifecycle
             .lock()
@@ -347,6 +353,7 @@ impl MeetingService {
         // An updater may replace the packaged transcription assets. Cancel/reap first so a
         // whisper child cannot retain old executable/model resources across installation.
         self.transcripts.cancel_and_join_all();
+        self.notes.cancel_and_join_all();
         self.update_blocked.store(true, Ordering::Release);
         Ok(())
     }
@@ -388,6 +395,22 @@ impl MeetingService {
         self.transcripts.get(&self.store, id)
     }
 
+    pub(crate) fn start_notes(&self, id: &str) -> io::Result<MeetingNotes> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) || self.window_closed.load(Ordering::Acquire)
+        {
+            return Ok(notes_jobs::MeetingNotes::failed_for_lifecycle());
+        }
+        self.notes.start(self.store.clone(), id)
+    }
+
+    pub(crate) fn notes(&self, id: &str) -> io::Result<MeetingNotes> {
+        self.notes.get(&self.store, id)
+    }
+
     pub(crate) fn delete(&self, id: &str) -> io::Result<()> {
         // Serialize deletion with lookup/open/publication. A successful delete cannot race a
         // newly published ticket for the same session, while deleting another item preserves
@@ -400,6 +423,9 @@ impl MeetingService {
         // that all private source/text derivatives are gone before delete returns.
         if self.transcripts.is_active(id) {
             self.transcripts.cancel_and_join_all();
+        }
+        if self.notes.is_active(id) {
+            self.notes.cancel_and_join_all();
         }
         self.store.delete(id)?;
         self.revoke_playback_id(id);
@@ -705,6 +731,129 @@ mod tests {
             })
             .expect("restored start");
         service.shutdown();
+    }
+
+    /// Native service acceptance against the deliberately local test Ollama. The test seeds a
+    /// finalized library entry plus its saved transcript, then proves notes survive reopening
+    /// and are removed with the recording. It is opt-in because it loads a real local model.
+    #[test]
+    #[ignore = "requires OPENKRISP_NOTES_TEST_PORT and a local qwen2.5:3b Ollama model"]
+    fn service_notes_persist_reopen_and_delete_real_local_model() {
+        let directory = tempfile::tempdir().expect("private test directory");
+        let (taps, _writers) =
+            RecordingFixture::pair([48_000, 48_000], [1, 1]).expect("fixture routes");
+        let service =
+            MeetingService::new(directory.path().join("meetings"), taps.recording_sources())
+                .expect("service starts");
+        let mut writer = service.store.begin([true, true]).expect("seed meeting");
+        let id = writer.id().to_owned();
+        writer
+            .append(&vec![[0, 0]; 48_000 * 5])
+            .expect("seed playable audio");
+        writer
+            .finish(Vec::new(), 0, false)
+            .expect("finalize seeded meeting");
+        service
+            .store
+            .write_transcript(
+                &id,
+                &storage::StoredTranscript {
+                    segments: vec![
+                        transcription::Segment {
+                            source: transcription::Source::You,
+                            start_ms: 0,
+                            end_ms: 2_000,
+                            text: "Kickoff: we agreed to launch the project next week.".to_owned(),
+                        },
+                        transcription::Segment {
+                            source: transcription::Source::Remote,
+                            start_ms: 2_100,
+                            end_ms: 4_000,
+                            text: "Ava will prepare the launch checklist by Friday.".to_owned(),
+                        },
+                        transcription::Segment {
+                            source: transcription::Source::You,
+                            start_ms: 4_100,
+                            end_ms: 5_000,
+                            text: "We might add a dashboard later.".to_owned(),
+                        },
+                    ],
+                    error: None,
+                },
+            )
+            .expect("save transcript");
+
+        assert_eq!(
+            service.start_notes(&id).expect("start notes").state,
+            notes_jobs::NotesState::Processing
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let notes = loop {
+            let notes = service.notes(&id).expect("poll notes");
+            if notes.state != notes_jobs::NotesState::Processing {
+                break notes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "local notes extraction timed out"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            notes.state,
+            notes_jobs::NotesState::Ready,
+            "notes failed: {:?}",
+            notes.error
+        );
+        assert!(!notes.summary.is_empty(), "summary has cited content");
+        assert!(!notes.decisions.is_empty(), "accepted launch is a decision");
+        assert!(
+            !notes.action_items.is_empty(),
+            "owner/due action is present: {notes:?}"
+        );
+        assert!(
+            notes
+                .action_items
+                .iter()
+                .any(|item| item.owner.as_deref() == Some("Ava")
+                    && item.due_date.as_deref() == Some("Friday")),
+            "owner/due metadata is preserved: {notes:?}"
+        );
+        assert!(
+            !notes
+                .decisions
+                .iter()
+                .chain(&notes.action_items)
+                .any(|item| item.text.contains("dashboard")),
+            "unaccepted proposal is neither a decision nor an action"
+        );
+        for item in notes
+            .summary
+            .iter()
+            .chain(&notes.decisions)
+            .chain(&notes.action_items)
+        {
+            assert!(
+                item.start_ms < item.end_ms && item.end_ms <= 5_000,
+                "valid cited interval"
+            );
+        }
+
+        drop(service);
+        let reopened =
+            MeetingService::new(directory.path().join("meetings"), taps.recording_sources())
+                .expect("service reopens");
+        assert_eq!(
+            reopened.notes(&id).expect("persisted notes").state,
+            notes_jobs::NotesState::Ready
+        );
+        reopened
+            .delete(&id)
+            .expect("delete removes notes with meeting");
+        assert!(
+            reopened.notes(&id).is_err(),
+            "deleted notes are unavailable"
+        );
     }
 
     /// Slow, real-engine acceptance coverage. It intentionally uses the public service API
