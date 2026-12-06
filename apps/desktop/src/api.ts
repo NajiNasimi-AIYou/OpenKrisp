@@ -198,6 +198,8 @@ export interface RouteConfig {
   targetLatencyMs: number;
   denoise: DenoiseSettings;
   echoCancellation: boolean;
+  /** Experimental local target-speaker isolation; only valid for physical microphone routes. */
+  targetSpeakerIsolation: boolean;
 }
 
 export interface EchoCancellationSnapshot {
@@ -273,6 +275,7 @@ export interface RoutePreferences {
   targetLatencyMs: number;
   denoise: DenoiseSettings;
   echoCancellation: boolean;
+  targetSpeakerIsolation: boolean;
 }
 
 export interface DesktopSettings {
@@ -311,6 +314,7 @@ export interface StartRouteRequest {
   targetLatencyMs: number;
   denoise: DenoiseSettings;
   echoCancellation?: boolean;
+  targetSpeakerIsolation?: boolean;
 }
 
 const eventTopics = [

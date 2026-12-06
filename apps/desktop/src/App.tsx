@@ -18,6 +18,7 @@ import { useRouteDraft } from "./useRouteDraft";
 import { isPipeWireDefaultAlias, routeCanStop, routeIsActive, routeSelectionError, routeToStop } from "./routing";
 import { initialDesktopState, normalizeApiError, reduceDesktopState } from "./state";
 import { MeetingRecording } from "./MeetingRecording";
+import voiceLockGuide from "../../../docs/VOICE_LOCK.md?raw";
 
 export function App() {
   return <I18nProvider><DesktopApp /></I18nProvider>;
@@ -84,6 +85,11 @@ function DesktopApp() {
   const running = state.connected && route?.state === "running";
   const status = audioStatus(route, state.connected, pendingStart !== null, t);
   const settingsProblem = Boolean(settings.error || settings.status?.writeError || settings.status?.loadWarning);
+  const isolationActive = running && route?.config.targetSpeakerIsolation === true;
+  const isolationFailed = route?.state === "failed" && route.config.targetSpeakerIsolation === true;
+  const isolationRecovering = route?.config.targetSpeakerIsolation === true && route.state === "recovering";
+  const isolationPending = selection.targetSpeakerIsolation && (pendingStart !== null ||
+    (route?.config.targetSpeakerIsolation === true && (route.state === "starting" || route.state === "reconfiguring")));
 
   function navigate(open: boolean) {
     navigationRequested.current = true;
@@ -147,6 +153,28 @@ function DesktopApp() {
           {inputs.map((device) => <option key={device.id} value={device.id}>{device.name}{device.isDefaultInput ? t("microphone.default") : ""}</option>)}
         </select>
         {hasStarted ? <p id="microphone-locked" className="device-hint">{starting && state.connected ? t("common.preparing") : t("common.changeDevices")}</p> : null}
+        <section className="voice-isolation" aria-labelledby="voice-isolation-title">
+          <div className="voice-isolation-heading">
+            <div><h3 id="voice-isolation-title">{t("microphone.voiceIsolation")}</h3><p>{t("microphone.voiceIsolationExperimental")}</p></div>
+            <label className="toggle-control" htmlFor="target-speaker-isolation">
+              <span className="sr-only">{t("microphone.voiceIsolation")}</span>
+              <input id="target-speaker-isolation" type="checkbox" role="switch" checked={selection.targetSpeakerIsolation}
+                disabled={editingLocked} onChange={(event) => setSelection({ ...selection, targetSpeakerIsolation: event.target.checked })} />
+              <span aria-hidden="true" className="toggle-track"><span /></span>
+            </label>
+          </div>
+          <p className={`voice-isolation-status${isolationActive ? " is-active" : ""}`} role="status">
+            {isolationFailed ? t("microphone.voiceIsolationFailed") : isolationActive ? t("microphone.voiceIsolationActive")
+              : isolationRecovering ? t("microphone.voiceIsolationRecovering") : isolationPending ? t("microphone.voiceIsolationStarting")
+                : selection.targetSpeakerIsolation ? t("microphone.voiceIsolationNextStart") : t("microphone.voiceIsolationOff")}
+          </p>
+          <details className="setup-help voice-isolation-help"><summary>{t("microphone.voiceIsolationSetup")}</summary>
+            <p>{t("microphone.voiceIsolationPrivacy")}</p>
+            <ol><li>{t("microphone.voiceIsolationStepPython")}</li><li>{t("microphone.voiceIsolationStepModels")}</li><li>{t("microphone.voiceIsolationStepReference")}</li></ol>
+            <p>{t("microphone.voiceIsolationFormats")}</p>
+            <details className="voice-isolation-guide"><summary>{t("microphone.voiceIsolationGuide")}</summary><pre>{voiceLockGuide}</pre></details>
+          </details>
+        </section>
         <AudioLevel label={t("microphone.level")} value={route?.metrics.inputPeak ?? 0} active={running} />
         <MicrophoneTest inputId={selection.inputId} outputId={testOutputId} denoise={selection.denoise}
           available={state.connected && settings.ready && !updates.installing && snapshot?.shuttingDown !== true && testInputAvailable && physicalOutputs.some((device) => device.id === testOutputId)} visible={!helpOpen} />

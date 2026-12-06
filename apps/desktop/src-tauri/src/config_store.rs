@@ -23,6 +23,8 @@ pub struct RoutePreferences {
     pub target_latency_ms: u16,
     pub denoise: DenoiseSettings,
     pub echo_cancellation: bool,
+    #[serde(default)]
+    pub target_speaker_isolation: bool,
 }
 
 impl RoutePreferences {
@@ -38,6 +40,7 @@ impl RoutePreferences {
                 ..DenoiseSettings::default()
             },
             echo_cancellation: true,
+            target_speaker_isolation: false,
         }
     }
 
@@ -87,9 +90,10 @@ impl DesktopSettings {
         self.incoming.validate()?;
         if self.incoming.destination_kind != DestinationKind::PhysicalOutput
             || self.incoming.echo_cancellation
+            || self.incoming.target_speaker_isolation
         {
             return Err(ConfigStoreError::Invalid(
-                "incoming settings require physical playback and no capture AEC",
+                "incoming settings require physical playback without capture AEC or voice isolation",
             ));
         }
         Ok(())
@@ -220,6 +224,30 @@ mod tests {
         let reopened = ConfigStore::open(path);
         assert!(reopened.load_warning.is_none());
         assert_eq!(reopened.initial, settings);
+    }
+
+    #[test]
+    fn legacy_settings_without_voice_isolation_load_with_the_feature_off() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut legacy = serde_json::to_value(StoredSettings {
+            schema_version: SETTINGS_SCHEMA_VERSION,
+            settings: DesktopSettings::default(),
+        })
+        .unwrap();
+        legacy["settings"]["microphone"]
+            .as_object_mut()
+            .unwrap()
+            .remove("targetSpeakerIsolation");
+        legacy["settings"]["incoming"]
+            .as_object_mut()
+            .unwrap()
+            .remove("targetSpeakerIsolation");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = ConfigStore::open(path);
+        assert!(loaded.load_warning.is_none());
+        assert!(!loaded.initial.microphone.target_speaker_isolation);
+        assert!(!loaded.initial.incoming.target_speaker_isolation);
     }
 
     #[test]

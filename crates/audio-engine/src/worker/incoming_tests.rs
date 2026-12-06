@@ -166,7 +166,9 @@ fn incoming_priority_skips_inference_and_resets_once_before_resuming() {
             .process_frame(&mut reducer, &mut output, &metrics, &[0.1; 960])
             .expect("frame");
         sink.read(&mut scratch).expect("sink");
-        graph.reset_after_discontinuity(&mut reducer, &metrics);
+        graph
+            .reset_after_discontinuity(&mut reducer, &metrics)
+            .expect("reset");
     }
     assert!(metrics.snapshot().degraded);
     assert_eq!(metrics.snapshot().inference_last_us, 0);
@@ -194,7 +196,9 @@ fn incoming_priority_skips_inference_and_resets_once_before_resuming() {
         .expect("suspend again");
     sink.read(&mut scratch).expect("sink");
     config.priority_pressure.store(false, Ordering::Release);
-    graph.reset_after_discontinuity(&mut reducer, &metrics);
+    graph
+        .reset_after_discontinuity(&mut reducer, &metrics)
+        .expect("reset");
     graph
         .model
         .process_frame(&mut reducer, &mut output, &metrics, &[0.1; 960])

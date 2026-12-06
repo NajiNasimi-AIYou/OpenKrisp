@@ -28,6 +28,7 @@ fn dto_safe_domain_graph_round_trips() {
             VirtualEndpointId::new("virtual:microphone").expect("valid endpoint ID"),
         ),
         echo_cancellation: false,
+        target_speaker_isolation: true,
         processing_mode: ProcessingMode::SpeechDenoise,
         target_latency_ms: NonZeroU16::new(60).expect("non-zero latency"),
         denoise: DenoiseSettings {
@@ -159,6 +160,7 @@ fn engine_snapshot_round_trip_contains_no_pcm_payload() {
             DeviceId::new("coreaudio:output").expect("valid output ID"),
         ),
         echo_cancellation: false,
+        target_speaker_isolation: false,
         processing_mode: ProcessingMode::SpeechDenoise,
         target_latency_ms: NonZeroU16::new(40).expect("non-zero latency"),
         denoise: DenoiseSettings::default(),
@@ -249,6 +251,10 @@ fn legacy_route_defaults_enable_aec_without_claiming_active_processing() {
     });
     let config: RouteConfig = serde_json::from_value(value.clone()).unwrap();
     assert!(config.echo_cancellation);
+    assert!(
+        !config.target_speaker_isolation,
+        "legacy routes must not opt into target-speaker isolation"
+    );
     let mut snapshot =
         serde_json::to_value(RouteSnapshot::pending(config, PipelineState::Running)).unwrap();
     snapshot.as_object_mut().unwrap().remove("echoCancellation");

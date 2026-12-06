@@ -440,6 +440,7 @@ impl EngineDriver for ProductionDriver {
                 platform_route: Some(config.clone()),
                 model_path,
                 denoise: config.denoise.clone(),
+                target_speaker_isolation: config.target_speaker_isolation,
                 initially_bypassed: bypassed,
                 incoming: config.is_incoming(),
                 priority_pressure,
@@ -608,15 +609,8 @@ impl ManagedRoute for HeadlessRoute {
             successful_recoveries: snapshot.successful_recoveries,
             uptime_seconds: snapshot.uptime_seconds,
             fault: self.endpoint_fault.clone().or_else(|| {
-                (snapshot.state == PipelineState::Failed).then(|| {
-                    EngineErrorDto::new(
-                        ErrorCode::StreamError,
-                        "The audio route stopped after its recovery budget was exhausted.",
-                    )
-                    .with_suggested_action(
-                        "Reconnect the selected devices and start the route again.",
-                    )
-                })
+                (snapshot.state == PipelineState::Failed)
+                    .then(|| headless_route_failure(snapshot.last_recovery_error.as_deref()))
             }),
         }
     }
@@ -649,6 +643,36 @@ impl ManagedRoute for HeadlessRoute {
             .release_route(&self.config.id)
             .map_err(OperationFailure::from_routing);
         stopped.and(released)
+    }
+}
+
+/// Maps terminal monitor diagnostics to user-safe route faults. VoxLock's helper reports can
+/// include filesystem details, so expose only a stable diagnosis rather than its raw text.
+fn headless_route_failure(last_recovery_error: Option<&str>) -> EngineErrorDto {
+    let isolation_message = last_recovery_error.and_then(|error| {
+        let error = error.to_ascii_lowercase();
+        if !error.contains("target speaker isolation") && !error.contains("voxlock") {
+            return None;
+        }
+        Some(if error.contains("startup timed out") {
+            "Target-speaker isolation could not start before its helper deadline."
+        } else if error.contains("frame deadline exceeded") {
+            "Target-speaker isolation missed its helper processing deadline."
+        } else if error.contains("helper is unavailable") {
+            "Target-speaker isolation helper became unavailable."
+        } else {
+            "Target-speaker isolation failed before audio could be routed."
+        })
+    });
+    match isolation_message {
+        Some(message) => EngineErrorDto::new(ErrorCode::StreamError, message).with_suggested_action(
+            "Check target-speaker isolation enrollment and model setup, then start the route again.",
+        ),
+        None => EngineErrorDto::new(
+            ErrorCode::StreamError,
+            "The audio route stopped after its recovery budget was exhausted.",
+        )
+        .with_suggested_action("Reconnect the selected devices and start the route again."),
     }
 }
 
@@ -1403,6 +1427,11 @@ fn validate_route_config(config: &RouteConfig) -> Result<(), EngineError> {
             "Incoming audio requires a physical output",
         ));
     }
+    if config.is_incoming() && config.target_speaker_isolation {
+        return Err(EngineError::InvalidConfiguration(
+            "target speaker isolation is only available for physical microphone routes",
+        ));
+    }
     Ok(())
 }
 
@@ -1573,10 +1602,67 @@ mod tests {
                 DeviceId::new("fake:output").expect("valid output ID"),
             ),
             echo_cancellation: false,
+            target_speaker_isolation: false,
             processing_mode: ProcessingMode::SpeechDenoise,
             target_latency_ms: NonZeroU16::new(40).expect("non-zero latency"),
             denoise: DenoiseSettings::default(),
         }
+    }
+
+    #[test]
+    fn target_speaker_isolation_rejects_incoming_routes() {
+        let mut config = route_config();
+        config.source = SourceEndpoint::SystemLoopback(
+            audio_protocol::LoopbackEndpointId::new("fake:loopback").expect("valid ID"),
+        );
+        config.target_speaker_isolation = true;
+        assert!(matches!(
+            validate_route_config(&config),
+            Err(EngineError::InvalidConfiguration(
+                "target speaker isolation is only available for physical microphone routes"
+            ))
+        ));
+    }
+
+    #[test]
+    fn exhausted_voxlock_recovery_surfaces_isolation_guidance_without_runtime_paths() {
+        let fault = headless_route_failure(Some(
+            "DSP worker initialization failed: target speaker isolation failed: VoxLock helper startup timed out at /private/tmp/openkrisp-voxlock/reference.wav",
+        ));
+
+        assert_eq!(fault.code, ErrorCode::StreamError);
+        assert_eq!(
+            fault.message,
+            "Target-speaker isolation could not start before its helper deadline."
+        );
+        assert_eq!(
+            fault.suggested_action.as_deref(),
+            Some(
+                "Check target-speaker isolation enrollment and model setup, then start the route again."
+            )
+        );
+        assert!(!fault.message.contains("/private"));
+        assert!(
+            !fault
+                .suggested_action
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Reconnect")
+        );
+    }
+
+    #[test]
+    fn exhausted_hardware_recovery_keeps_device_reconnect_guidance() {
+        let fault = headless_route_failure(Some("audio input device disconnected"));
+
+        assert_eq!(
+            fault.message,
+            "The audio route stopped after its recovery budget was exhausted."
+        );
+        assert_eq!(
+            fault.suggested_action.as_deref(),
+            Some("Reconnect the selected devices and start the route again.")
+        );
     }
 
     #[cfg(feature = "aec-prototype")]

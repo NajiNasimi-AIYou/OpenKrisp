@@ -19,6 +19,7 @@ export function automaticDraft(draft: RouteDraft, snapshot: EngineSnapshot): Rou
     inputId: microphone ? draft.inputId : endpointId,
     outputId: microphone ? endpointId : draft.outputId,
     mode: "speech_denoise",
+    targetSpeakerIsolation: microphone && draft.targetSpeakerIsolation,
   };
 }
 
@@ -37,7 +38,7 @@ export function initialSettings(settings: DesktopSettings, snapshot: EngineSnaps
 }
 
 const preferenceFields = [
-  "inputId", "outputId", "destinationKind", "mode", "targetLatencyMs", "denoise", "echoCancellation",
+  "inputId", "outputId", "destinationKind", "mode", "targetLatencyMs", "denoise", "echoCancellation", "targetSpeakerIsolation",
 ] as const satisfies readonly (keyof RoutePreferences)[];
 
 function samePreference(a: RoutePreferences, b: RoutePreferences, key: keyof RoutePreferences): boolean {

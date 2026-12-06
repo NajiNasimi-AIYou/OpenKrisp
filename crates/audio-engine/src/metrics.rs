@@ -124,6 +124,13 @@ impl RouteMetricsStore {
             .store(duration_us(latency), Ordering::Relaxed);
     }
 
+    /// Adds a fixed stage delay once during worker startup.
+    pub(crate) fn add_fixed_latency(&self, latency: Duration) {
+        self.atoms
+            .fixed_latency_us
+            .fetch_add(duration_us(latency), Ordering::Relaxed);
+    }
+
     pub(crate) fn record_input_level(&self, peak: f32, rms: f32) {
         store_f32(&self.atoms.input_peak, peak);
         store_f32(&self.atoms.input_rms, rms);

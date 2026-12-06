@@ -30,6 +30,8 @@ const INFERENCE_WINDOW: usize = 128;
 #[cfg(test)]
 #[path = "worker/incoming_tests.rs"]
 mod incoming_tests;
+#[cfg(test)]
+mod voxlock_quality;
 
 /// Fixed graph configuration known before the reducer is constructed on its worker.
 #[derive(Clone, Debug)]
@@ -40,6 +42,10 @@ pub struct PipelineWorkerConfig {
     pub output_target_fill_frames: usize,
     pub initially_bypassed: bool,
     pub denoise_enabled: bool,
+    /// Isolates the enrolled speaker before both wet and dry microphone paths.
+    pub target_speaker_isolation: bool,
+    /// Benchmark-only: permits the bounded offline helper watchdog instead of live device slack.
+    pub(crate) voxlock_unpaced: bool,
     pub crossfade_ms: u32,
     /// Incoming routes skip inference in bypass and yield to microphone pressure.
     pub incoming: bool,
@@ -64,6 +70,8 @@ impl PipelineWorkerConfig {
             output_target_fill_frames,
             initially_bypassed: false,
             denoise_enabled: true,
+            target_speaker_isolation: false,
+            voxlock_unpaced: false,
             crossfade_ms: DEFAULT_CROSSFADE_MS,
             incoming: false,
             priority_pressure: Arc::new(AtomicBool::new(false)),
@@ -98,6 +106,10 @@ pub enum WorkerError {
     Denoise(#[from] DenoiseError),
     #[error("the worker supports mono/stereo reducers; incoming stereo requires stereo output")]
     UnsupportedModelChannels,
+    #[error("target speaker isolation is only available for physical microphone routes")]
+    InvalidTargetSpeakerIsolation,
+    #[error("target speaker isolation failed: {0}")]
+    VoxLock(String),
     #[cfg(feature = "aec-prototype")]
     #[error("AEC requires timestamped microphone capture and a 48 kHz mono, 480-sample model")]
     InvalidAecConfiguration,
@@ -310,6 +322,12 @@ where
                         return Err(error);
                     }
                 }
+            }
+            if config.target_speaker_isolation
+                && let Err(error) = graph.start_target_speaker_isolation(&metrics)
+            {
+                let _ = ready_tx.send(Err(error.clone()));
+                return Err(error);
             }
             if ready_tx.send(Ok(descriptor)).is_err() {
                 return Ok(());
@@ -856,6 +874,66 @@ mod tests {
             stats: NoiseReductionStats::default(),
         })
         .expect("valid fake")
+    }
+
+    #[test]
+    fn target_speaker_isolation_cannot_enter_an_incoming_graph() {
+        let input = format(1);
+        let output = format(1);
+        let (_producer, consumer) = bounded_audio_ring(4_800, input.channels).expect("input");
+        let (sink, _) = bounded_audio_ring(4_800, output.channels).expect("output");
+        let metrics = RouteMetricsStore::new(
+            consumer.metrics(),
+            sink.metrics(),
+            input.clone(),
+            output.clone(),
+        );
+        let mut config = PipelineWorkerConfig::new(input, output, 3_840);
+        config.incoming = true;
+        config.target_speaker_isolation = true;
+
+        assert!(matches!(
+            PipelineGraph::new(&config, fake().descriptor(), &metrics, 4_800),
+            Err(WorkerError::InvalidTargetSpeakerIsolation)
+        ));
+    }
+
+    #[test]
+    fn unavailable_target_speaker_stage_fails_before_worker_readiness() {
+        const VOXLOCK_ENV: [&str; 3] = [
+            "OPENKRISP_VOXLOCK_PYTHON",
+            "OPENKRISP_VOXLOCK_MODELS",
+            "OPENKRISP_VOXLOCK_REFERENCE",
+        ];
+        if VOXLOCK_ENV
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            // A real benchmark invocation deliberately supplies these process-wide variables.
+            // Its ignored graph benchmark covers the configured path instead.
+            return;
+        }
+        let format = format(1);
+        let (_input, consumer) = bounded_audio_ring(4_800, format.channels).expect("input");
+        let (producer, mut output) = bounded_audio_ring(4_800, format.channels).expect("output");
+        let metrics = RouteMetricsStore::new(
+            consumer.metrics(),
+            producer.metrics(),
+            format.clone(),
+            format.clone(),
+        );
+        let mut config = PipelineWorkerConfig::new(format.clone(), format, 3_840);
+        config.target_speaker_isolation = true;
+
+        assert!(matches!(
+            spawn_pipeline_worker(config, consumer, producer, metrics, || Ok(fake())),
+            Err(WorkerStartError::Initialization(WorkerError::VoxLock(_)))
+        ));
+        let mut samples = [0.0; 480];
+        assert_eq!(
+            output.read(&mut samples).expect("output ring").read_frames,
+            0
+        );
     }
 
     fn wait_for_output(output: &AudioRingConsumer, target_frames: usize) -> bool {

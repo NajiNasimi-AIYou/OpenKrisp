@@ -42,6 +42,8 @@ pub struct StartRouteRequest {
     pub denoise: DenoiseSettings,
     #[serde(default = "audio_protocol::default_echo_cancellation")]
     pub echo_cancellation: bool,
+    #[serde(default)]
+    pub target_speaker_isolation: bool,
 }
 
 impl TryFrom<StartRouteRequest> for RouteConfig {
@@ -66,6 +68,11 @@ impl TryFrom<StartRouteRequest> for RouteConfig {
         if incoming && !matches!(request.destination_kind, DestinationKind::PhysicalOutput) {
             return Err(ApiError::invalid_configuration(
                 "Incoming audio requires physical headphones or speakers.",
+            ));
+        }
+        if incoming && request.target_speaker_isolation {
+            return Err(ApiError::invalid_configuration(
+                "Keep my voice is available only for a physical microphone.",
             ));
         }
         let destination = match request.destination_kind {
@@ -104,6 +111,7 @@ impl TryFrom<StartRouteRequest> for RouteConfig {
             target_latency_ms,
             denoise: request.denoise,
             echo_cancellation: !incoming && request.echo_cancellation,
+            target_speaker_isolation: !incoming && request.target_speaker_isolation,
         })
     }
 }
@@ -162,6 +170,7 @@ mod tests {
             target_latency_ms: 40,
             denoise: DenoiseSettings::default(),
             echo_cancellation: true,
+            target_speaker_isolation: false,
         }
     }
 
@@ -198,6 +207,34 @@ mod tests {
         assert!(
             !parse(value).echo_cancellation,
             "incoming playback is never echo cancelled"
+        );
+    }
+
+    #[test]
+    fn target_speaker_isolation_defaults_off_and_rejects_incoming_audio() {
+        let value = serde_json::json!({
+            "routeId": "mic", "sourceDeviceId": "mic:physical", "sourceKind": "physical_input",
+            "destinationDeviceId": "out:physical", "targetLatencyMs": 40,
+            "denoise": {"enabled": true, "attenuationLimitDb": null, "postFilterEnabled": false}
+        });
+        let disabled = RouteConfig::try_from(
+            serde_json::from_value::<StartRouteRequest>(value.clone()).unwrap(),
+        )
+        .unwrap();
+        assert!(!disabled.target_speaker_isolation);
+        let mut enabled = value;
+        enabled["targetSpeakerIsolation"] = serde_json::json!(true);
+        assert!(
+            RouteConfig::try_from(
+                serde_json::from_value::<StartRouteRequest>(enabled.clone()).unwrap()
+            )
+            .unwrap()
+            .target_speaker_isolation
+        );
+        enabled["sourceKind"] = serde_json::json!("system_loopback");
+        assert!(
+            RouteConfig::try_from(serde_json::from_value::<StartRouteRequest>(enabled).unwrap())
+                .is_err()
         );
     }
 

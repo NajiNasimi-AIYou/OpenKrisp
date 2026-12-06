@@ -83,6 +83,15 @@ reopening the app does not start audio automatically.
   window or quitting saves an active recording before OpenKrisp exits; switching
   to your call app does not stop it.
 
+## Experimental voice lock
+
+Voice lock is an opt-in local experiment that can emphasize an enrolled speaker
+during overlapping speech. It is off by default and needs a separately installed
+local Python runtime, model files, and an authorized short voice profile; the app
+does not download any of these automatically. It can leak or suppress speech and
+increase latency, so it is not a security or identity-verification feature. See
+[experimental voice-lock setup and benchmark limits](docs/VOICE_LOCK.md).
+
 ## Local transcripts (optional)
 
 Transcription is a manual, local action: OpenKrisp never sends a recording to a

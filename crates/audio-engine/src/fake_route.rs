@@ -230,7 +230,7 @@ impl<R: NoiseReducer> SimulatedRoute<R> {
             return Err(SimulationError::InvalidState(self.state));
         }
         self.state = PipelineState::Stopping;
-        self.graph.reset(&mut self.reducer, &self.metrics);
+        self.graph.reset(&mut self.reducer, &self.metrics)?;
         self.state = PipelineState::Stopped;
         Ok(())
     }

@@ -61,6 +61,11 @@ pub struct RouteConfig {
     /// Microphone AEC preference, independent of denoise bypass. Ignored on incoming routes.
     #[serde(default = "default_echo_cancellation")]
     pub echo_cancellation: bool,
+    /// Enables target-speaker isolation for physical microphone routes.
+    ///
+    /// This remains opt-in so existing saved routes retain their current signal path.
+    #[serde(default)]
+    pub target_speaker_isolation: bool,
 }
 
 /// New desktop routes and saved profiles without an explicit choice enable microphone AEC.
@@ -94,6 +99,7 @@ impl RouteConfig {
             target_latency_ms,
             denoise: DenoiseSettings::default(),
             echo_cancellation: false,
+            target_speaker_isolation: false,
         }
     }
     /// Validates settings that cannot be encoded directly in the field types.

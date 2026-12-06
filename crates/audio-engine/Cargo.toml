@@ -15,10 +15,12 @@ audio-protocol = { path = "../audio-protocol" }
 ctrlc.workspace = true
 denoise-core = { path = "../denoise-core" }
 denoise-dfn = { path = "../denoise-dfn" }
+libc = "=0.2.189"
 platform-routing = { path = "../platform-routing" }
 ringbuf.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 allocation-counter.workspace = true

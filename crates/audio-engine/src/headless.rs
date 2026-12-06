@@ -49,6 +49,8 @@ pub struct HeadlessMonitorConfig {
     pub platform_route: Option<audio_protocol::RouteConfig>,
     pub model_path: PathBuf,
     pub denoise: DenoiseSettings,
+    /// Optional worker-side target-speaker stage for physical microphone routes.
+    pub target_speaker_isolation: bool,
     pub initially_bypassed: bool,
     pub incoming: bool,
     pub priority_pressure: Arc<AtomicBool>,
@@ -76,6 +78,7 @@ impl Default for HeadlessMonitorConfig {
             platform_route: None,
             model_path: default_model_path(),
             denoise: DenoiseSettings::default(),
+            target_speaker_isolation: false,
             initially_bypassed: false,
             incoming: false,
             priority_pressure: Arc::new(AtomicBool::new(false)),
@@ -108,6 +111,11 @@ impl HeadlessMonitorConfig {
         {
             return Err(HeadlessMonitorError::InvalidConfiguration(
                 "latency and queue durations must be non-zero",
+            ));
+        }
+        if self.incoming && self.target_speaker_isolation {
+            return Err(HeadlessMonitorError::InvalidConfiguration(
+                "target speaker isolation is only available for physical microphone routes",
             ));
         }
         if self.target_latency_ms > self.output_capacity_ms {
@@ -809,6 +817,7 @@ fn build_generation(
     );
     worker_config.initially_bypassed = config.initially_bypassed;
     worker_config.incoming = config.incoming;
+    worker_config.target_speaker_isolation = config.target_speaker_isolation;
     #[cfg(feature = "aec-prototype")]
     {
         worker_config.aec = config.aec.as_ref().map(|aec| aec.diagnostics.clone());

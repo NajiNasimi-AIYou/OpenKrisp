@@ -57,7 +57,7 @@ describe("initial device preferences", () => {
     const reordered = { incoming: saved.incoming, microphone: {
       denoise: { postFilterEnabled: false, attenuationLimitDb: null, enabled: true },
       echoCancellation: true, mode: saved.microphone.mode, targetLatencyMs: 40,
-      destinationKind: saved.microphone.destinationKind, outputId: "", inputId: "",
+      destinationKind: saved.microphone.destinationKind, outputId: "", inputId: "", targetSpeakerIsolation: false,
     } };
     expect(sameSettings(saved, reordered)).toBe(true);
     expect(preferenceChanges(saved.microphone, reordered.microphone)).toEqual({});
@@ -71,6 +71,13 @@ describe("initial device preferences", () => {
     const current = { ...previous, inputId: "user:mic" };
     expect(preferenceChanges(previous, next, current)).toEqual({ outputId: "snapshot:output" });
     expect(preferenceChanges(previous, current)).toEqual({ inputId: "user:mic" });
+  });
+  it("keeps the desired voice-isolation setting while automatic device selection runs", () => {
+    const settings = defaultSettings();
+    settings.microphone.targetSpeakerIsolation = true;
+    const next = initialSettings(settings, snapshot);
+    expect(next.microphone.targetSpeakerIsolation).toBe(true);
+    expect(next.incoming.targetSpeakerIsolation).toBe(false);
   });
 
   it("retires technical preferences and bypass without losing physical devices", () => {
