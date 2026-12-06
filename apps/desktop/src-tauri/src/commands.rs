@@ -120,6 +120,20 @@ pub async fn get_meeting_notes(
         .map_err(|error| ApiError::invalid_configuration(format!("Notes are unavailable: {error}")))
 }
 
+/// Runs bounded, local question answering against an already-saved transcript. The native
+/// service owns transcript reads and model work; the renderer sends only an ID and a question.
+#[tauri::command]
+pub async fn ask_meeting(
+    id: String,
+    question: String,
+    state: State<'_, AppState>,
+) -> Result<crate::meeting::MeetingAnswer, crate::meeting::AskError> {
+    let meeting = state.meeting.clone();
+    tauri::async_runtime::spawn_blocking(move || meeting.ask(&id, &question))
+        .await
+        .map_err(|_| crate::meeting::AskError::processing_failed())?
+}
+
 #[tauri::command]
 pub async fn start_meeting_notes(
     id: String,

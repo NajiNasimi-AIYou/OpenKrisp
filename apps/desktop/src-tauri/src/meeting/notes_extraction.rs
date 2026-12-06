@@ -5,6 +5,7 @@
 //! avoids nesting a runtime when a caller happens to originate from one, and lets cancellation
 //! return while an uncooperative local server is timing out.
 
+mod question;
 mod summary;
 #[cfg(test)]
 mod verification_tests;
@@ -28,7 +29,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 // Leave room in the local model context for the schema, instructions, JSON escaping and output.
 const MAX_CHUNK_BYTES: usize = 10 * 1024;
+/// Hard ceiling before any question/notes inference allocation or HTTP request.  This is kept
+/// deliberately below the local model context/work queue limits; callers can surface this as a
+/// recoverable "shorten the meeting" failure rather than attempting unbounded map/reduce work.
+pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+
+/// Answer a question using only canonical transcript passages as evidence.
+///
+/// The model is never allowed to manufacture a citation: `question` validates every selected
+/// id against the supplied transcript before constructing the service response.
+pub(crate) fn answer_question(
+    segments: &[Segment],
+    question: &str,
+    cancelled: &AtomicBool,
+) -> Result<super::ask::MeetingAnswer, NotesError> {
+    question::answer_question(segments, question, cancelled)
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +71,7 @@ pub(crate) struct NoteItem {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NotesError {
     TranscriptUnavailable,
+    TranscriptTooLarge,
     ServiceUnavailable,
     ModelMissing,
     RemoteModel,
@@ -66,6 +84,7 @@ impl std::fmt::Display for NotesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::TranscriptUnavailable => "Transcript is unavailable.",
+            Self::TranscriptTooLarge => "Transcript is too large to process locally.",
             Self::ServiceUnavailable => "Local Ollama is unavailable.",
             Self::ModelMissing => "The local notes model is unavailable.",
             Self::RemoteModel => "Notes require a local Ollama model.",
@@ -211,13 +230,20 @@ struct PromptPart {
 }
 
 fn bounded_chunks(segments: &[Segment]) -> Vec<Vec<PromptPart>> {
+    bounded_chunks_with_limit(segments, MAX_CHUNK_BYTES)
+}
+
+/// Split every segment at a caller-supplied, UTF-8-safe request bound. Production callers use
+/// `MAX_CHUNK_BYTES`; question-answering tests use a smaller bound to exercise map/reduce
+/// behavior without making the local model process artificial multi-kilobyte filler.
+fn bounded_chunks_with_limit(segments: &[Segment], max_chunk_bytes: usize) -> Vec<Vec<PromptPart>> {
     let mut chunks = Vec::new();
     let mut current = Vec::new();
     let mut bytes = 0usize;
     for (index, segment) in segments.iter().enumerate() {
-        for text in utf8_parts(&segment.text, MAX_CHUNK_BYTES.saturating_sub(48)) {
+        for text in utf8_parts(&segment.text, max_chunk_bytes.saturating_sub(48)) {
             let cost = text.len() + 48;
-            if !current.is_empty() && bytes.saturating_add(cost) > MAX_CHUNK_BYTES {
+            if !current.is_empty() && bytes.saturating_add(cost) > max_chunk_bytes {
                 chunks.push(std::mem::take(&mut current));
                 bytes = 0;
             }

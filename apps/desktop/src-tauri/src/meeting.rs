@@ -1,5 +1,6 @@
 //! Native-only meeting recorder.  PCM never crosses the Tauri IPC boundary.
 
+mod ask;
 mod notes_extraction;
 mod notes_jobs;
 #[cfg(any(target_os = "linux", test))]
@@ -27,6 +28,7 @@ use std::{
 use audio_engine::{MeetingTimeline, RecordingLease, RecordingSources};
 use serde::Serialize;
 
+pub(crate) use ask::{AskError, MeetingAnswer};
 pub(crate) use notes_jobs::MeetingNotes;
 pub(crate) use storage::MeetingSummary;
 use storage::{MeetingWriter, Store};
@@ -135,6 +137,7 @@ pub(crate) struct MeetingService {
     store: Store,
     transcripts: TranscriptJobs,
     notes: notes_jobs::NotesJobs,
+    asks: ask::AskJobs,
     sources: RecordingSources,
     session: Arc<Mutex<SharedSession>>,
     lifecycle: Arc<Mutex<()>>,
@@ -156,6 +159,7 @@ impl MeetingService {
             store,
             transcripts: TranscriptJobs::default(),
             notes: notes_jobs::NotesJobs::default(),
+            asks: ask::AskJobs::default(),
             sources,
             session: Arc::new(Mutex::new(SharedSession::default())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -318,12 +322,15 @@ impl MeetingService {
     /// the last armed blocks available and ensures a native quit never abandons an open WAV.
     pub(crate) fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
-        self.transcripts.cancel_and_join_all();
-        self.notes.cancel_and_join_all();
+        // Share the gate with ask's final preflight/start so a task which entered before the
+        // flag cannot register after cancellation has already swept active work.
         let _lifecycle = self
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.transcripts.cancel_and_join_all();
+        self.notes.cancel_and_join_all();
+        self.asks.cancel_and_join_all();
         let _ = self.stop();
         let worker = self
             .session
@@ -354,6 +361,7 @@ impl MeetingService {
         // whisper child cannot retain old executable/model resources across installation.
         self.transcripts.cancel_and_join_all();
         self.notes.cancel_and_join_all();
+        self.asks.cancel_and_join_all();
         self.update_blocked.store(true, Ordering::Release);
         Ok(())
     }
@@ -411,6 +419,35 @@ impl MeetingService {
         self.notes.get(&self.store, id)
     }
 
+    /// Answer a renderer-supplied question from the saved transcript only. Answers are
+    /// intentionally ephemeral: no question, answer, or derived transcript text is persisted.
+    pub(crate) fn ask(&self, id: &str, question: &str) -> Result<MeetingAnswer, AskError> {
+        let question = ask::validate_question(question)?;
+        let (receiver, generation, ticket) = {
+            // This gate covers lifecycle checks and the private Store read, but is deliberately
+            // released before model work so close/delete handlers remain responsive.
+            let _lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.shutting_down.load(Ordering::Acquire)
+                || self.update_blocked.load(Ordering::Acquire)
+                || self.window_closed.load(Ordering::Acquire)
+            {
+                return Err(AskError::interrupted());
+            }
+            let segments = self.store.ask_input(id)?;
+            let started = self.asks.start(id, segments, question.to_owned())?;
+            // Close-to-tray does not take the lifecycle gate. Catch a close that raced our
+            // Store preflight before releasing it; a later close revokes the active token.
+            if self.window_closed.load(Ordering::Acquire) {
+                self.asks.request_cancel_all();
+            }
+            started
+        };
+        self.asks.receive(receiver, generation, ticket)
+    }
+
     pub(crate) fn delete(&self, id: &str) -> io::Result<()> {
         // Serialize deletion with lookup/open/publication. A successful delete cannot race a
         // newly published ticket for the same session, while deleting another item preserves
@@ -427,6 +464,7 @@ impl MeetingService {
         if self.notes.is_active(id) {
             self.notes.cancel_and_join_all();
         }
+        self.asks.cancel_and_join_id(id);
         self.store.delete(id)?;
         self.revoke_playback_id(id);
         Ok(())
@@ -487,6 +525,7 @@ impl MeetingService {
     /// never waits for a streaming worker or takes the lifecycle gate.
     pub(crate) fn on_window_close(&self) {
         self.begin_window_close();
+        self.asks.request_cancel_all();
         let _ = self.stop();
         self.revoke_playback();
     }
@@ -643,6 +682,31 @@ mod tests {
     };
 
     #[test]
+    fn ask_requires_a_saved_ready_transcript_and_does_not_start_model_work() {
+        let directory = tempfile::tempdir().expect("private test directory");
+        let service = MeetingService::new(
+            directory.path().join("meetings"),
+            NativeAudioTaps::default().recording_sources(),
+        )
+        .expect("service starts");
+
+        assert_eq!(
+            service
+                .ask("missing", "What did we decide?")
+                .expect_err("missing transcript is rejected")
+                .code,
+            "transcriptUnavailable"
+        );
+        assert_eq!(
+            service
+                .ask("missing", "  \n  ")
+                .expect_err("invalid input is rejected before storage")
+                .code,
+            "invalidQuestion"
+        );
+    }
+
+    #[test]
     fn stop_and_quit_publish_a_cutoff_and_reject_late_starts() {
         let directory = tempfile::tempdir().expect("private test directory");
         let (taps, _writers) =
@@ -731,6 +795,75 @@ mod tests {
             })
             .expect("restored start");
         service.shutdown();
+    }
+
+    #[test]
+    #[ignore = "requires OPENKRISP_NOTES_TEST_PORT and a local qwen2.5:3b Ollama model"]
+    fn service_ask_returns_canonical_citations_without_persisting_an_artifact() {
+        let directory = tempfile::tempdir().expect("private test directory");
+        let meeting_root = directory.path().join("meetings");
+        let service = MeetingService::new(
+            meeting_root.clone(),
+            NativeAudioTaps::default().recording_sources(),
+        )
+        .expect("service starts");
+        let mut writer = service.store.begin([true, true]).expect("seed meeting");
+        let id = writer.id().to_owned();
+        writer
+            .append(&vec![[0, 0]; 48_000 * 3])
+            .expect("seed playable audio");
+        writer
+            .finish(Vec::new(), 0, false)
+            .expect("finalize seeded meeting");
+        let segments = vec![
+            transcription::Segment {
+                source: transcription::Source::You,
+                start_ms: 100,
+                end_ms: 1_000,
+                text: "I committed to send the signed agreement by Friday.".to_owned(),
+            },
+            transcription::Segment {
+                source: transcription::Source::Remote,
+                start_ms: 1_100,
+                end_ms: 2_000,
+                text: "Ava will review the agreement on Monday after legal approval.".to_owned(),
+            },
+        ];
+        service
+            .store
+            .write_transcript(
+                &id,
+                &storage::StoredTranscript {
+                    segments: segments.clone(),
+                    error: None,
+                },
+            )
+            .expect("save transcript");
+        let entry = meeting_root.join(&id);
+        let before = fs::read_dir(&entry)
+            .expect("entry contents")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        let answer = service
+            .ask(&id, "What did I commit to do, and who will review it?")
+            .expect("local model answer");
+        let MeetingAnswer::Answered { citations, .. } = answer else {
+            panic!("expected evidence-backed answer");
+        };
+        assert!(!citations.is_empty(), "answer carries citations");
+        for citation in citations {
+            let segment = &segments[citation.segment_index];
+            assert_eq!(citation.source, segment.source);
+            assert_eq!(citation.start_ms, segment.start_ms);
+            assert_eq!(citation.end_ms, segment.end_ms);
+            assert_eq!(citation.text, segment.text);
+        }
+        let after = fs::read_dir(&entry)
+            .expect("entry contents")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(after, before, "ask writes no meeting-library artifact");
     }
 
     /// Native service acceptance against the deliberately local test Ollama. The test seeds a

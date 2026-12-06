@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -33,6 +33,9 @@ const TRANSCRIPT_JOB_LOCK: &str = ".transcript.job.lock";
 const TRANSCRIPTION_WORK: &str = ".transcription-work";
 const NOTES: &str = "notes.json";
 const NOTES_JOB_LOCK: &str = ".notes.job.lock";
+// This bounds the serialized sidecar before serde can allocate transcript strings for Ask. It
+// deliberately leaves room for escaped 128 KiB text plus supported segment metadata.
+const MAX_ASK_TRANSCRIPT_JSON_BYTES: u64 = 4 * 1024 * 1024;
 const WRITE_CHUNK_FRAMES: usize = 4096;
 
 #[derive(Clone)]
@@ -449,6 +452,33 @@ impl Store {
         }
         let directory = self.finalized_directory(id)?;
         validate_segments(&directory, &transcript.segments)?;
+        Ok(transcript.segments)
+    }
+
+    /// Ask has a stricter read path than notes: reject an unexpectedly large serialized sidecar
+    /// before deserialization. The renderer still supplies only an ID; this never changes the
+    /// existing transcript or notes readers.
+    pub(crate) fn ask_input(&self, id: &str) -> Result<Vec<Segment>, NotesError> {
+        let directory = self
+            .finalized_directory(id)
+            .map_err(|_| NotesError::TranscriptUnavailable)?;
+        let path = directory.join(TRANSCRIPT);
+        if symlink_or_missing(&path).map_err(|_| NotesError::TranscriptUnavailable)? {
+            return Err(NotesError::TranscriptUnavailable);
+        }
+        let transcript: StoredTranscript = read_json_bounded(&path, MAX_ASK_TRANSCRIPT_JSON_BYTES)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::FileTooLarge {
+                    NotesError::TranscriptTooLarge
+                } else {
+                    NotesError::TranscriptUnavailable
+                }
+            })?;
+        if transcript.error.is_some() || transcript.segments.is_empty() {
+            return Err(NotesError::TranscriptUnavailable);
+        }
+        validate_segments(&directory, &transcript.segments)
+            .map_err(|_| NotesError::TranscriptUnavailable)?;
         Ok(transcript.segments)
     }
 
@@ -1127,6 +1157,31 @@ fn read_json<T: for<'a> Deserialize<'a>>(path: &Path) -> io::Result<T> {
     serde_json::from_reader(file).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// Opens a regular library sidecar without following a final symlink, checks its serialized
+/// size, then caps the actual reader too so a concurrent writer cannot expand it past the bound.
+fn read_json_bounded<T: for<'a> Deserialize<'a>>(path: &Path, max_bytes: u64) -> io::Result<T> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("transcript is not a regular library file"));
+    }
+    if metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "transcript sidecar exceeds ask read limit",
+        ));
+    }
+    serde_json::from_reader(BufReader::new(file.take(max_bytes.saturating_add(1))))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 fn symlink_or_missing(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(metadata.file_type().is_symlink() || !metadata.is_file()),
@@ -1516,6 +1571,37 @@ mod tests {
                 .expect("bounded legacy input")
                 .len(),
             1
+        );
+        assert_eq!(
+            reopened.ask_input(&id).expect("bounded ask input").len(),
+            1,
+            "Ask accepts a normal validated saved transcript"
+        );
+    }
+
+    #[test]
+    fn ask_rejects_an_oversized_serialized_transcript_before_deserializing_it() {
+        let temp = tempfile::tempdir().expect("private store");
+        let root = temp.path().join("meetings");
+        let store = Store::new(root.clone());
+        let id = finalized(&store);
+        let oversized = StoredTranscript {
+            segments: vec![Segment {
+                source: super::super::transcription::Source::You,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "x".repeat(MAX_ASK_TRANSCRIPT_JSON_BYTES as usize),
+            }],
+            error: None,
+        };
+        let serialized = serde_json::to_vec(&oversized).expect("serialize oversized transcript");
+        assert!(serialized.len() as u64 > MAX_ASK_TRANSCRIPT_JSON_BYTES);
+        fs::write(root.join(&id).join(TRANSCRIPT), serialized).expect("inject transcript");
+
+        assert_eq!(
+            store.ask_input(&id),
+            Err(NotesError::TranscriptTooLarge),
+            "the bounded Ask path must reject before serde reads the large text"
         );
     }
 
