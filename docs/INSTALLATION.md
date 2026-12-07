@@ -263,15 +263,34 @@ line. Otherwise make the variables part of the desktop-launch environment. The
 overrides are optional when the native CLI location and default model path are
 used.
 
+## OpenAI for Notes and Ask
+
+On macOS, OpenAI is the primary provider for Notes and Ask. Open OpenKrisp
+**Settings** and save your OpenAI API project key in the Meeting AI section.
+The app stores the key in macOS Keychain as
+`app.openkrisp.desktop.meeting-inference` under the account `openai-api-key`.
+Use the same Settings page to replace or remove it.
+
+Create a saved transcript using the local `whisper.cpp` workflow. Then open
+**Notes** or **Ask** and confirm the OpenAI request. Notes send saved
+transcript text. Ask also sends your question. OpenKrisp sends these
+requests to the OpenAI Responses API with response storage disabled. Raw
+audio, recording paths, and playback stay on your device. OpenAI API usage is
+billed to your project and subject to its
+[API data controls](https://developers.openai.com/api/docs/guides/your-data).
+
+Choose **Ollama** for local processing on macOS or Linux. See the local setup
+below.
+
 ## Local meeting notes
 
 Meeting notes are optional and generated only when you ask for them. First create
 a transcript for a saved recording. Then open **Notes** in that recording's row
-and select **Generate notes**. The result has **Summary**, **Decisions**, and
-**Action items** sections; select an item to play the corresponding recorded
-passage.
+and select **Ollama** before generating notes. The result has **Summary**,
+**Decisions**, and **Action items** sections. Select an item to play the
+corresponding recorded passage.
 
-OpenKrisp connects only to a trusted Ollama server on the same computer at its
+In Ollama mode, OpenKrisp connects only to a server on the same computer at its
 fixed loopback address, `127.0.0.1:11434`. Its client disables proxies and
 redirects, and rejects cloud-model selections and remote model markers. The app
 therefore sends transcript text only to the process listening at that address;
@@ -280,9 +299,7 @@ it cannot be configured to use another endpoint.
 This is a client-side boundary, not process attestation: the loopback port is
 unauthenticated, and OpenKrisp cannot verify which program owns it or whether
 that program itself sends data elsewhere. Install and run only an Ollama process
-you trust, and configure that process for local-only operation. OpenKrisp itself
-does not upload recordings or transcripts, select a remote/cloud model, or
-create/send tasks in another service.
+you trust, and configure that process for local-only operation.
 
 ### Install Ollama and the default model
 
@@ -340,26 +357,23 @@ service troubleshooting.
 
 ## Ask a saved meeting
 
-Question answering uses the same local Ollama installation and model as meeting
-notes. First create a transcript for a saved recording. Open **Ask** in that
-recording's row, type a question (up to 2,000 characters), then select **Ask
-question**. The reply is extractive: it uses only evidence from the saved
-transcript and shows the cited speaker and timestamp. If the transcript cannot
-support an answer, OpenKrisp returns an insufficient-evidence result instead of
-inventing one.
+Question answering uses the same provider options as meeting notes. First create
+a transcript for a saved recording. Open **Ask** in that recording's row,
+choose your provider, type a question (up to 2,000 characters), then submit it.
+The reply uses only evidence from the saved transcript and shows the cited
+speaker and timestamp. If the transcript cannot support an answer, OpenKrisp
+reports insufficient evidence.
 
-To keep local model work bounded, question answering accepts up to 8,192
-transcript segments and 128 KiB of cumulative UTF-8 transcript text. Separate
+Question answering accepts up to 8,192 transcript segments and 128 KiB of
+cumulative UTF-8 transcript text. Separate
 prompt and evidence bounds can also reject an unusually complex transcript. If
 a saved transcript exceeds a limit, it remains available to read and play; ask
 a question about a shorter recording or use the transcript directly instead.
 
-Questions, answers, and citations are kept only for the current response; they
-are not written to the recording library. The same trusted-local-Ollama boundary
-applies: OpenKrisp uses only `127.0.0.1:11434` with proxies and redirects
-disabled, rejects cloud/remote model signals, and cannot authenticate or attest
-to the process listening on that port. Use a trusted local-only Ollama server,
-such as one restarted with `OLLAMA_NO_CLOUD=1`.
+OpenKrisp keeps questions, answers, and citations in the current view. In
+Ollama mode it uses the local server at `127.0.0.1:11434` with proxies and
+redirects disabled. Use a trusted local-only Ollama server, such as one
+restarted with `OLLAMA_NO_CLOUD=1`.
 
 ## Verification and remaining acceptance
 

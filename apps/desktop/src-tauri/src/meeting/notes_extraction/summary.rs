@@ -12,8 +12,7 @@ use serde_json::json;
 
 use super::super::transcription::Segment;
 use super::{
-    ChatResponse, NoteItem, NotesError, PromptPart, bounded_chunks, cancellable, interrupted,
-    ollama_url, read_capped,
+    InferenceProvider, NoteItem, NotesError, PromptPart, bounded_chunks, infer_content, interrupted,
 };
 
 const MAP_CANDIDATES: usize = 4;
@@ -34,13 +33,14 @@ struct Candidate {
 pub(super) async fn summarize(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     segments: &[Segment],
     cancelled: &AtomicBool,
 ) -> Result<Vec<NoteItem>, NotesError> {
     let mut candidates = Vec::new();
     for chunk in bounded_chunks(segments) {
         interrupted(cancelled)?;
-        candidates.extend(nominate(client, model, segments, &chunk, cancelled).await?);
+        candidates.extend(nominate(client, model, provider, segments, &chunk, cancelled).await?);
     }
     deduplicate(&mut candidates);
     if candidates.is_empty() {
@@ -51,7 +51,7 @@ pub(super) async fn summarize(
         let mut next = Vec::new();
         for batch in candidates.chunks(REDUCE_INPUTS) {
             interrupted(cancelled)?;
-            next.extend(rank(client, model, batch, cancelled).await?);
+            next.extend(rank(client, model, provider, batch, cancelled).await?);
         }
         deduplicate(&mut next);
         candidates = next;
@@ -66,6 +66,7 @@ pub(super) async fn summarize(
 async fn nominate(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     segments: &[Segment],
     chunk: &[PromptPart],
     cancelled: &AtomicBool,
@@ -82,35 +83,16 @@ async fn nominate(
         }},
         "required": ["ids"]
     });
-    let request = json!({
-        "model": model, "stream": false,
-        "options": { "temperature": 0, "num_ctx": 8192, "num_predict": 1024 },
-        "format": schema,
-        "messages": [
-            { "role": "system", "content": "Select one to four segment ids that make the best concise meeting recap. When two or more substantive points are available, select at least two so the recap covers outcomes, progress, rationale, risks, or context; a meeting with no decision still needs its important discussion summarized. Return ids only. Do not invent facts, times, people, or references, and do not select by transcript position." },
-            { "role": "user", "content": format!("Transcript segments:\n{transcript}") }
-        ]
-    });
-    let response = cancellable(
-        client.post(ollama_url("/api/chat")).json(&request).send(),
-        cancelled,
-    )
-    .await?
-    .map_err(|_| NotesError::ServiceUnavailable)?;
-    if !response.status().is_success() {
-        return Err(NotesError::ProcessingFailed);
-    }
-    let body = read_capped(response, cancelled).await?;
-    let chat: ChatResponse =
-        serde_json::from_slice(&body).map_err(|_| NotesError::ProcessingFailed)?;
+    let content = infer_content(client, model, provider, super::InferencePrompt { system: "Select one to four segment ids that make the best concise meeting recap. When two or more substantive points are available, select at least two so the recap covers outcomes, progress, rationale, risks, or context; a meeting with no decision still needs its important discussion summarized. Return ids only. Do not invent facts, times, people, or references, and do not select by transcript position.", user: format!("Transcript segments:\n{transcript}"), schema, max_output_tokens: 1024 }, cancelled).await?;
     let selected: IdSelection =
-        serde_json::from_str(&chat.message.content).map_err(|_| NotesError::ProcessingFailed)?;
+        serde_json::from_str(&content).map_err(|_| NotesError::ProcessingFailed)?;
     Ok(valid_nominations(selected, segments, chunk))
 }
 
 async fn rank(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     candidates: &[Candidate],
     cancelled: &AtomicBool,
 ) -> Result<Vec<Candidate>, NotesError> {
@@ -133,29 +115,9 @@ async fn rank(
         }},
         "required": ["ids"]
     });
-    let request = json!({
-        "model": model, "stream": false,
-        "options": { "temperature": 0, "num_ctx": 8192, "num_predict": 256 },
-        "format": schema,
-        "messages": [
-            { "role": "system", "content": "Rank the candidate transcript passages into a concise, representative meeting recap. Return one to four ids only. Prefer informational coverage and importance, including important late material when warranted; never select based only on position. Do not add text or facts." },
-            { "role": "user", "content": format!("Candidates:\n{choices}") }
-        ]
-    });
-    let response = cancellable(
-        client.post(ollama_url("/api/chat")).json(&request).send(),
-        cancelled,
-    )
-    .await?
-    .map_err(|_| NotesError::ServiceUnavailable)?;
-    if !response.status().is_success() {
-        return Err(NotesError::ProcessingFailed);
-    }
-    let body = read_capped(response, cancelled).await?;
-    let chat: ChatResponse =
-        serde_json::from_slice(&body).map_err(|_| NotesError::ProcessingFailed)?;
+    let content = infer_content(client, model, provider, super::InferencePrompt { system: "Rank the candidate transcript passages into a concise, representative meeting recap. Return one to four ids only. Prefer informational coverage and importance, including important late material when warranted; never select based only on position. Do not add text or facts.", user: format!("Candidates:\n{choices}"), schema, max_output_tokens: 256 }, cancelled).await?;
     let selected: Ranking =
-        serde_json::from_str(&chat.message.content).map_err(|_| NotesError::ProcessingFailed)?;
+        serde_json::from_str(&content).map_err(|_| NotesError::ProcessingFailed)?;
     let ranked = valid_ranking(selected, candidates);
     (!ranked.is_empty())
         .then_some(ranked)
@@ -331,7 +293,13 @@ mod tests {
         let client = Client::builder().no_proxy().build().expect("local client");
         let cancelled = AtomicBool::new(false);
         let recap = runtime
-            .block_on(summarize(&client, "qwen2.5:3b", &segments, &cancelled))
+            .block_on(summarize(
+                &client,
+                "qwen2.5:3b",
+                &InferenceProvider::Ollama,
+                &segments,
+                &cancelled,
+            ))
             .expect("local summary");
         assert!((1..=4).contains(&recap.len()));
         for item in &recap {

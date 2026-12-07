@@ -85,7 +85,15 @@ export interface MeetingTranscript {
 }
 
 export type MeetingNotesState = "notStarted" | "processing" | "ready" | "failed";
-export type MeetingNotesError = "transcriptUnavailable" | "serviceUnavailable" | "modelMissing" | "remoteModel" | "processingFailed" | "interrupted" | "notesBusy" | null;
+export type MeetingInferenceProvider = "ollama" | "openAi";
+export type MeetingInferenceSelection =
+  | { provider: "ollama" }
+  | { provider: "openAi"; transcriptConsent: boolean };
+export interface MeetingInferenceStatus {
+  openAiAvailable: boolean;
+  openAiKeyConfigured: boolean;
+}
+export type MeetingNotesError = "transcriptUnavailable" | "transcriptTooLarge" | "serviceUnavailable" | "modelMissing" | "remoteModel" | "processingFailed" | "interrupted" | "notesBusy" | "openAiUnavailable" | "openAiRejected" | "openAiKeyRequired" | "openAiConsentRequired" | "openAiUnsupported" | null;
 export interface MeetingNoteItem {
   text: string;
   segmentIndex: number;
@@ -103,7 +111,7 @@ export interface MeetingNotes {
   error: MeetingNotesError;
 }
 
-export type MeetingAskError = "invalidQuestion" | "transcriptUnavailable" | "transcriptTooLarge" | "serviceUnavailable" | "modelMissing" | "remoteModel" | "processingFailed" | "interrupted" | "busy";
+export type MeetingAskError = "invalidQuestion" | "transcriptUnavailable" | "transcriptTooLarge" | "serviceUnavailable" | "modelMissing" | "remoteModel" | "processingFailed" | "interrupted" | "busy" | "openAiUnavailable" | "openAiRejected" | "openAiKeyRequired" | "openAiConsentRequired" | "openAiUnsupported";
 export interface MeetingAnswerCitation {
   segmentIndex: number;
   source: "you" | "remote";
@@ -351,8 +359,11 @@ export const api = {
   getMeetingTranscript: (id: string) => invoke<MeetingTranscript>("get_meeting_transcript", { id }),
   startMeetingTranscription: (id: string) => invoke<MeetingTranscript>("start_meeting_transcription", { id }),
   getMeetingNotes: (id: string) => invoke<MeetingNotes>("get_meeting_notes", { id }),
-  startMeetingNotes: (id: string) => invoke<MeetingNotes>("start_meeting_notes", { id }),
-  askMeeting: (request: { id: string; question: string }) => invoke<MeetingAskResult>("ask_meeting", request),
+  getMeetingInferenceStatus: () => invoke<MeetingInferenceStatus>("get_meeting_inference_status"),
+  setMeetingOpenAiKey: (apiKey: string) => invoke<MeetingInferenceStatus>("set_meeting_openai_key", { apiKey }),
+  deleteMeetingOpenAiKey: () => invoke<MeetingInferenceStatus>("delete_meeting_openai_key"),
+  startMeetingNotes: (request: { id: string; selection: MeetingInferenceSelection }) => invoke<MeetingNotes>("start_meeting_notes", request),
+  askMeeting: (request: { id: string; question: string; selection: MeetingInferenceSelection }) => invoke<MeetingAskResult>("ask_meeting", request),
   getEngineSnapshot: () => invoke<EngineSnapshot>("get_engine_snapshot"),
   getSettings: () => invoke<SettingsSnapshot>("get_settings"),
   saveSettings: (request: SaveSettingsRequest) => invoke<SettingsSnapshot>("save_settings", { request }),

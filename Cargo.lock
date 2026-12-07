@@ -3010,6 +3010,7 @@ dependencies = [
  "minisign-verify",
  "reqwest",
  "rustls",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",

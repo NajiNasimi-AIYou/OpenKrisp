@@ -9,6 +9,7 @@ const apiMocks = vi.hoisted(() => ({
   getMeetingTranscript: vi.fn(), startMeetingTranscription: vi.fn(),
   getMeetingNotes: vi.fn(), startMeetingNotes: vi.fn(),
   askMeeting: vi.fn(),
+  getMeetingInferenceStatus: vi.fn(), setMeetingOpenAiKey: vi.fn(), deleteMeetingOpenAiKey: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ convertFileSrc: (path: string) => `asset://${path}`, isTauri: () => false, invoke: vi.fn() }));
 vi.mock("./api", () => ({ api: apiMocks }));
@@ -33,6 +34,7 @@ beforeEach(() => {
   apiMocks.getMeetingTranscript.mockResolvedValue({ state: "notStarted", segments: [], error: null });
   apiMocks.getMeetingNotes.mockResolvedValue({ state: "notStarted", summary: [], decisions: [], actionItems: [], error: null });
   apiMocks.askMeeting.mockResolvedValue({ status: "insufficient", citations: [] });
+  apiMocks.getMeetingInferenceStatus.mockResolvedValue({ openAiAvailable: false, openAiKeyConfigured: false });
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); });
@@ -43,7 +45,7 @@ function button(label: string) {
   return result;
 }
 async function click(label: string) { await act(async () => { button(label).click(); }); }
-async function render(helpOpen = false) { await act(async () => root.render(<I18nProvider><MeetingRecording helpOpen={helpOpen} /></I18nProvider>)); }
+async function render(helpOpen = false, onOpenMeetingSettings?: () => void) { await act(async () => root.render(<I18nProvider><MeetingRecording helpOpen={helpOpen} onOpenMeetingSettings={onOpenMeetingSettings} /></I18nProvider>)); }
 function setInput(node: HTMLInputElement, value: string) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(node, value);
   node.dispatchEvent(new Event("input", { bubbles: true }));
@@ -192,7 +194,7 @@ describe("MeetingRecording", () => {
     await click("Notes");
     expect(apiMocks.getMeetingNotes).toHaveBeenCalledWith("local-1");
     await click("Generate notes");
-    expect(apiMocks.startMeetingNotes).toHaveBeenCalledWith("local-1");
+    expect(apiMocks.startMeetingNotes).toHaveBeenCalledWith({ id: "local-1", selection: { provider: "ollama" } });
   });
 
   it("plays every note category from its own source time", async () => {
@@ -226,7 +228,7 @@ describe("MeetingRecording", () => {
     const question = host.querySelector<HTMLInputElement>("input[type=text]")!;
     await act(async () => { setInput(question, "When is the draft due?"); });
     await click("Ask question");
-    expect(apiMocks.askMeeting).toHaveBeenCalledWith({ id: "local-1", question: "When is the draft due?" });
+    expect(apiMocks.askMeeting).toHaveBeenCalledWith({ id: "local-1", question: "When is the draft due?", selection: { provider: "ollama" } });
     expect(host.textContent).toContain("The draft is due Friday.");
     const citations = [...host.querySelectorAll<HTMLButtonElement>(".meeting-citation")];
     expect(citations).toHaveLength(2);
@@ -236,6 +238,46 @@ describe("MeetingRecording", () => {
     await act(async () => { player.dispatchEvent(new Event("loadedmetadata")); player.dispatchEvent(new Event("seeked")); });
     expect(player.currentTime).toBeCloseTo(3);
     expect(citations[1]!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("defaults to OpenAI when available, hands missing keys to Settings, and requires per-action transcript consent", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    apiMocks.getMeetingInferenceStatus.mockResolvedValue({ openAiAvailable: true, openAiKeyConfigured: true });
+    const openSettings = vi.fn();
+    await render(false, openSettings); await click("Ask");
+    const openAi = host.querySelector<HTMLInputElement>('input[type="radio"]')!;
+    expect(openAi.checked).toBe(true);
+    await click("OpenAI settings");
+    expect(openSettings).toHaveBeenCalledOnce();
+    const question = host.querySelector<HTMLInputElement>('input[type="text"]')!;
+    await act(async () => { setInput(question, "What changed?"); });
+    await click("Ask question");
+    expect(apiMocks.askMeeting).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Confirm transcript sharing");
+    const consent = host.querySelector<HTMLInputElement>(".meeting-openai-consent input")!;
+    await act(async () => consent.click());
+    await act(async () => { setInput(question, "What changed next?"); });
+    await click("Ask question");
+    expect(apiMocks.askMeeting).not.toHaveBeenCalled();
+    expect(host.textContent).toContain("Confirm transcript sharing");
+    const renewedConsent = host.querySelector<HTMLInputElement>(".meeting-openai-consent input")!;
+    expect(renewedConsent.checked).toBe(false);
+    await act(async () => renewedConsent.click());
+    await click("Ask question");
+    expect(apiMocks.askMeeting).toHaveBeenLastCalledWith({ id: "local-1", question: "What changed next?", selection: { provider: "openAi", transcriptConsent: true } });
+    expect(renewedConsent.checked).toBe(false);
+  });
+
+  it("allows an explicit Mac Ollama choice without cloud consent", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", segments: [], error: null });
+    apiMocks.getMeetingInferenceStatus.mockResolvedValue({ openAiAvailable: true, openAiKeyConfigured: true });
+    await render(); await click("Ask");
+    const ollama = [...host.querySelectorAll("label")].find((node) => node.textContent === "Ollama (local)")!;
+    await act(async () => (ollama.querySelector("input") as HTMLInputElement).click());
+    const question = host.querySelector<HTMLInputElement>('input[type="text"]')!;
+    await act(async () => { setInput(question, "Keep this local"); });
+    await click("Ask question");
+    expect(apiMocks.askMeeting).toHaveBeenCalledWith({ id: "local-1", question: "Keep this local", selection: { provider: "ollama" } });
   });
 
   it("discards stale answers after an edit and permits a new question", async () => {
@@ -250,7 +292,7 @@ describe("MeetingRecording", () => {
     await act(async () => { setInput(question, "Second question"); resolveFirst({ status: "answered", answer: "Stale answer", citations: [] }); });
     expect(host.textContent).not.toContain("Stale answer");
     await click("Ask question");
-    expect(apiMocks.askMeeting).toHaveBeenLastCalledWith({ id: "local-1", question: "Second question" });
+    expect(apiMocks.askMeeting).toHaveBeenLastCalledWith({ id: "local-1", question: "Second question", selection: { provider: "ollama" } });
     expect(host.textContent).toContain("Fresh answer");
   });
 

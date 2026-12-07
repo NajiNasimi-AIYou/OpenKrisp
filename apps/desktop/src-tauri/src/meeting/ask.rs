@@ -15,7 +15,7 @@ use std::{
 use serde::Serialize;
 
 use super::{
-    notes_extraction::{self, NotesError},
+    notes_extraction::{self, InferenceProvider, NotesError},
     transcription::{Segment, Source},
 };
 
@@ -105,6 +105,21 @@ impl From<NotesError> for AskError {
             NotesError::ProcessingFailed => Self::processing_failed(),
             NotesError::Interrupted => Self::interrupted(),
             NotesError::NotesBusy => Self::busy(),
+            NotesError::OpenAiUnavailable => {
+                Self::new("openAiUnavailable", "OpenAI is unavailable.")
+            }
+            NotesError::OpenAiRejected => {
+                Self::new("openAiRejected", "OpenAI rejected the request.")
+            }
+            NotesError::OpenAiKeyRequired => {
+                Self::new("openAiKeyRequired", "An OpenAI API key is required.")
+            }
+            NotesError::OpenAiConsentRequired => {
+                Self::new("openAiConsentRequired", "OpenAI use requires consent.")
+            }
+            NotesError::OpenAiUnsupported => {
+                Self::new("openAiUnsupported", "OpenAI notes are not supported.")
+            }
         }
     }
 }
@@ -136,6 +151,7 @@ impl AskJobs {
         id: &str,
         segments: Vec<Segment>,
         question: String,
+        provider: InferenceProvider,
     ) -> Result<StartedJob, AskError> {
         self.reap_finished();
         let mut jobs = self
@@ -154,9 +170,13 @@ impl AskJobs {
         let handle = thread::Builder::new()
             .name("meeting-ask".to_owned())
             .spawn(move || {
-                let result =
-                    notes_extraction::answer_question(&segments, &question, &worker_cancelled)
-                        .map_err(AskError::from);
+                let result = notes_extraction::answer_question(
+                    &segments,
+                    &question,
+                    &provider,
+                    &worker_cancelled,
+                )
+                .map_err(AskError::from);
                 let result = if worker_cancelled.load(Ordering::Acquire) {
                     Err(AskError::interrupted())
                 } else {

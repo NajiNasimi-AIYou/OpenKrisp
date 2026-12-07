@@ -1,6 +1,7 @@
 //! Native-only meeting recorder.  PCM never crosses the Tauri IPC boundary.
 
 mod ask;
+mod inference_settings;
 mod notes_extraction;
 mod notes_jobs;
 #[cfg(any(target_os = "linux", test))]
@@ -29,6 +30,12 @@ use audio_engine::{MeetingTimeline, RecordingLease, RecordingSources};
 use serde::Serialize;
 
 pub(crate) use ask::{AskError, MeetingAnswer};
+pub(crate) use inference_settings::{
+    InferenceStatus, delete_key as delete_openai_key, openai_key, set_key as set_openai_key,
+    status as inference_status,
+};
+pub(crate) use notes_extraction::InferenceProvider;
+pub(crate) use notes_extraction::NotesError;
 pub(crate) use notes_jobs::MeetingNotes;
 pub(crate) use storage::MeetingSummary;
 use storage::{MeetingWriter, Store};
@@ -403,7 +410,11 @@ impl MeetingService {
         self.transcripts.get(&self.store, id)
     }
 
-    pub(crate) fn start_notes(&self, id: &str) -> io::Result<MeetingNotes> {
+    pub(crate) fn start_notes(
+        &self,
+        id: &str,
+        provider: InferenceProvider,
+    ) -> io::Result<MeetingNotes> {
         let _lifecycle = self
             .lifecycle
             .lock()
@@ -412,7 +423,7 @@ impl MeetingService {
         {
             return Ok(notes_jobs::MeetingNotes::failed_for_lifecycle());
         }
-        self.notes.start(self.store.clone(), id)
+        self.notes.start(self.store.clone(), id, provider)
     }
 
     pub(crate) fn notes(&self, id: &str) -> io::Result<MeetingNotes> {
@@ -421,7 +432,12 @@ impl MeetingService {
 
     /// Answer a renderer-supplied question from the saved transcript only. Answers are
     /// intentionally ephemeral: no question, answer, or derived transcript text is persisted.
-    pub(crate) fn ask(&self, id: &str, question: &str) -> Result<MeetingAnswer, AskError> {
+    pub(crate) fn ask(
+        &self,
+        id: &str,
+        question: &str,
+        provider: InferenceProvider,
+    ) -> Result<MeetingAnswer, AskError> {
         let question = ask::validate_question(question)?;
         let (receiver, generation, ticket) = {
             // This gate covers lifecycle checks and the private Store read, but is deliberately
@@ -437,7 +453,9 @@ impl MeetingService {
                 return Err(AskError::interrupted());
             }
             let segments = self.store.ask_input(id)?;
-            let started = self.asks.start(id, segments, question.to_owned())?;
+            let started = self
+                .asks
+                .start(id, segments, question.to_owned(), provider)?;
             // Close-to-tray does not take the lifecycle gate. Catch a close that raced our
             // Store preflight before releasing it; a later close revokes the active token.
             if self.window_closed.load(Ordering::Acquire) {
@@ -692,14 +710,14 @@ mod tests {
 
         assert_eq!(
             service
-                .ask("missing", "What did we decide?")
+                .ask("missing", "What did we decide?", InferenceProvider::Ollama)
                 .expect_err("missing transcript is rejected")
                 .code,
             "transcriptUnavailable"
         );
         assert_eq!(
             service
-                .ask("missing", "  \n  ")
+                .ask("missing", "  \n  ", InferenceProvider::Ollama)
                 .expect_err("invalid input is rejected before storage")
                 .code,
             "invalidQuestion"
@@ -846,7 +864,11 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
 
         let answer = service
-            .ask(&id, "What did I commit to do, and who will review it?")
+            .ask(
+                &id,
+                "What did I commit to do, and who will review it?",
+                InferenceProvider::Ollama,
+            )
             .expect("local model answer");
         let MeetingAnswer::Answered { citations, .. } = answer else {
             panic!("expected evidence-backed answer");
@@ -917,7 +939,10 @@ mod tests {
             .expect("save transcript");
 
         assert_eq!(
-            service.start_notes(&id).expect("start notes").state,
+            service
+                .start_notes(&id, InferenceProvider::Ollama)
+                .expect("start notes")
+                .state,
             notes_jobs::NotesState::Processing
         );
         let deadline = Instant::now() + Duration::from_secs(60);
