@@ -134,7 +134,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
       ]);
       if (!mounted.current || request !== sequence.current) return;
       setStatus(nextStatus);
-      if (nextItems) setItems(nextItems);
+      if (nextItems) { existingRecordingIds.current = new Set(nextItems.map(({ id }) => id)); setItems(nextItems); }
       if (nextStatus.error) { statusError.current = true; setError(nextStatus.error); }
       else if (statusError.current) { statusError.current = false; setError(null); }
       if (nextStatus.phase === "recording" || nextStatus.phase === "finalizing") {
@@ -164,10 +164,6 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
     void refresh(true);
     return () => { mounted.current = false; };
   }, [refresh]);
-
-  useEffect(() => {
-    existingRecordingIds.current = new Set(items.map(({ id }) => id));
-  }, [items]);
 
   useEffect(() => {
     const interval = status.phase === "idle" ? 5_000 : 1_000;
