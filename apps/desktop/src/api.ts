@@ -33,6 +33,9 @@ export interface MicTestStatus {
   positionMs: number;
   durationMs: number;
   error: string | null;
+  /** Present for voice-isolation tests so the UI can verify the native mode it captured. */
+  targetSpeakerIsolation?: boolean;
+  errorCode?: "voiceIsolationUnavailable" | "voiceIsolationFailed" | "insufficientVoiceAudio";
 }
 
 export type MeetingRecordingPhase = "idle" | "recording" | "finalizing" | "error";
@@ -334,7 +337,7 @@ export const api = {
     invoke<void>("update_route_settings", { request: { routeId, denoise } }),
   setRouteBypass: (routeId: string, bypassed: boolean) =>
     invoke<void>("set_route_bypass", { request: { routeId, bypassed } }),
-  startMicTest: (request: { inputId: string; outputId: string; denoise: DenoiseSettings }) =>
+  startMicTest: (request: { inputId: string; outputId: string; denoise: DenoiseSettings; targetSpeakerIsolation?: boolean }) =>
     invoke<MicTestStatus>("start_mic_test", request),
   getMicTestStatus: () => invoke<MicTestStatus>("get_mic_test_status"),
   controlMicTest: (action: MicTestAction) => invoke<MicTestStatus>("control_mic_test", { action }),

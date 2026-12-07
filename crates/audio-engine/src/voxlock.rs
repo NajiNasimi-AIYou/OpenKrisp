@@ -11,6 +11,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
@@ -31,7 +32,13 @@ const START_TIMEOUT: Duration = Duration::from_secs(12);
 // spurious process failure.
 const FRAME_TIMEOUT: Duration = Duration::from_millis(250);
 const RESET_TIMEOUT: Duration = Duration::from_secs(2);
+const START_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_REFERENCE_BYTES: u64 = 2 * 1024 * 1024;
+const LATENCY_FRAMES_48K: usize = 7296;
+const _: () = assert!(
+    (HELPER_BATCH_FRAMES - 1 + TRANSPORT_PREROLL_FRAMES) * INPUT_SAMPLES + DELAY_FRAMES_48K
+        == LATENCY_FRAMES_48K
+);
 type ModelFrame = [f32; MODEL_SAMPLES];
 
 // A request intentionally owns its fixed 160-sample frame: boxing it would allocate once per
@@ -45,16 +52,22 @@ enum Request {
     Reset {
         done: SyncSender<Result<(), String>>,
     },
-    Quit,
 }
 struct Response {
     epoch: u64,
     samples: Result<ModelFrame, String>,
 }
 
+struct HelperLaunch {
+    python: PathBuf,
+    models: PathBuf,
+    reference: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
 /// A prefilled playout queue gives the helper time to finish each 40-ms inference batch.
 pub(crate) struct VoxLockStage {
-    tx: SyncSender<Request>,
+    tx: Option<SyncSender<Request>>,
     rx: Receiver<Response>,
     worker: Option<thread::JoinHandle<()>>,
     child: Arc<Mutex<Option<Child>>>,
@@ -69,6 +82,26 @@ impl VoxLockStage {
         let python = absolute_env("OPENKRISP_VOXLOCK_PYTHON")?;
         let models = absolute_env("OPENKRISP_VOXLOCK_MODELS")?;
         let reference = absolute_env("OPENKRISP_VOXLOCK_REFERENCE")?;
+        Self::start_from_paths(python, models, reference, None)
+    }
+
+    /// Start a one-shot preview stage, abandoning startup promptly when its owner goes away.
+    pub(crate) fn start_cancellable(cancelled: &AtomicBool) -> Result<Self, String> {
+        let python = absolute_env("OPENKRISP_VOXLOCK_PYTHON")?;
+        let models = absolute_env("OPENKRISP_VOXLOCK_MODELS")?;
+        let reference = absolute_env("OPENKRISP_VOXLOCK_REFERENCE")?;
+        Self::start_from_paths(python, models, reference, Some(cancelled))
+    }
+
+    fn start_from_paths(
+        python: PathBuf,
+        models: PathBuf,
+        reference: PathBuf,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        if is_cancelled(cancelled) {
+            return Err("VoxLock startup cancelled".into());
+        }
         ensure_models(&models)?;
         let snapshot = private_snapshot_dir()
             .map_err(|e| format!("cannot create private VoxLock snapshot: {e}"))?;
@@ -78,45 +111,45 @@ impl VoxLockStage {
         let (output, rx) = mpsc::sync_channel(OUTPUT_QUEUE_FRAMES);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let child = Arc::new(Mutex::new(None));
+        let worker_cancelled = Arc::new(AtomicBool::new(false));
         let worker_child = Arc::clone(&child);
-        let worker_reference = private_reference.clone();
+        let helper_launch = HelperLaunch {
+            python,
+            models,
+            reference: private_reference.clone(),
+            cancelled: Arc::clone(&worker_cancelled),
+        };
         let worker = thread::Builder::new()
             .name("voxlock-transport".into())
             .spawn(move || {
                 let _snapshot = snapshot;
-                let _ = helper_loop(
-                    &python,
-                    &models,
-                    &worker_reference,
-                    input,
-                    output,
-                    ready_tx,
-                    worker_child,
-                );
+                let _ = helper_loop(helper_launch, input, output, ready_tx, worker_child);
             })
             .map_err(|e| format!("cannot start VoxLock helper thread: {e}"))?;
-        match ready_rx.recv_timeout(START_TIMEOUT) {
+        let startup = wait_for_ready(&ready_rx, cancelled, &worker_cancelled);
+        if !matches!(&startup, Ok(Ok(()))) {
+            // This closes the spawn/register race before cleanup observes the child holder.
+            worker_cancelled.store(true, Ordering::Release);
+        }
+        match startup {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                kill_and_reap(&child);
-                let _ = worker.join();
+                cleanup_startup(tx, child, worker);
                 return Err(e);
             }
-            Err(_) => {
-                kill_and_reap(&child);
-                let _ = worker.join();
-                return Err("VoxLock helper startup timed out".into());
+            Err(error) => {
+                cleanup_startup(tx, child, worker);
+                return Err(error);
             }
         }
         // READY follows model construction, which opens and consumes this file. It is no longer
         // needed by the child, so remove sensitive enrollment audio before live processing.
         if fs::remove_file(&private_reference).is_err() {
-            kill_and_reap(&child);
-            let _ = worker.join();
+            cleanup_startup(tx, child, worker);
             return Err("cannot remove private VoxLock reference snapshot".into());
         }
         let mut stage = Self {
-            tx,
+            tx: Some(tx),
             rx,
             worker: Some(worker),
             child,
@@ -126,12 +159,15 @@ impl VoxLockStage {
             playout: VecDeque::with_capacity(TRANSPORT_PREROLL_FRAMES),
         };
         for _ in 0..TRANSPORT_PREROLL_FRAMES {
+            if is_cancelled(cancelled) {
+                return Err("VoxLock startup cancelled".into());
+            }
             stage.enqueue([0.0; MODEL_SAMPLES])?;
         }
         // Do the first three batch exchanges at startup. This preserves twelve complete output
         // frames (120 ms) of slack, so batch jitter cannot block the first paced callbacks.
         for _ in 0..TRANSPORT_PREROLL_FRAMES {
-            let output = stage.receive()?;
+            let output = stage.receive_with_cancel(FRAME_TIMEOUT, cancelled)?;
             stage.playout.push_back(output);
         }
         Ok(stage)
@@ -203,9 +239,11 @@ impl VoxLockStage {
 
     /// 30-ms native output FIFO + 120-ms transport preroll + resampler group delay.
     pub(crate) fn latency(&self) -> Duration {
-        let samples = ((HELPER_BATCH_FRAMES - 1 + TRANSPORT_PREROLL_FRAMES) * INPUT_SAMPLES)
-            + DELAY_FRAMES_48K;
-        Duration::from_secs_f64(samples as f64 / 48_000.0)
+        Duration::from_secs_f64(self.latency_frames_48k() as f64 / 48_000.0)
+    }
+
+    pub(crate) fn latency_frames_48k(&self) -> usize {
+        LATENCY_FRAMES_48K
     }
     fn enqueue(&mut self, samples: ModelFrame) -> Result<(), String> {
         self.send(Request::Frame {
@@ -216,7 +254,11 @@ impl VoxLockStage {
         Ok(())
     }
     fn send(&self, request: Request) -> Result<(), String> {
-        match self.tx.try_send(request) {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| "VoxLock helper is unavailable".to_owned())?;
+        match tx.try_send(request) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.fail("VoxLock transport input backlog exceeded".into())
@@ -226,6 +268,43 @@ impl VoxLockStage {
     }
     fn receive(&mut self) -> Result<ModelFrame, String> {
         self.receive_with_budget(FRAME_TIMEOUT)
+    }
+    fn receive_with_cancel(
+        &mut self,
+        budget: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<ModelFrame, String> {
+        let expected = self
+            .queued_epochs
+            .pop_front()
+            .ok_or_else(|| "VoxLock transport response order failed".to_owned())?;
+        let started = std::time::Instant::now();
+        loop {
+            if is_cancelled(cancelled) {
+                return self.fail("VoxLock startup cancelled".into());
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return self.fail("VoxLock helper frame deadline exceeded".into());
+            }
+            match self.rx.recv_timeout(remaining.min(START_POLL_INTERVAL)) {
+                Ok(Response { epoch, samples }) if epoch == expected => {
+                    return samples
+                        .and_then(|frame| {
+                            if frame.iter().all(|s| s.is_finite()) {
+                                Ok(frame)
+                            } else {
+                                Err("VoxLock helper returned non-finite PCM".into())
+                            }
+                        })
+                        .or_else(|e| self.fail(e));
+                }
+                Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return self.fail("VoxLock helper transport closed unexpectedly".into());
+                }
+            }
+        }
     }
     fn receive_with_budget(&mut self, budget: Duration) -> Result<ModelFrame, String> {
         let expected = self
@@ -273,11 +352,52 @@ impl VoxLockStage {
 impl Drop for VoxLockStage {
     fn drop(&mut self) {
         kill_and_reap(&self.child);
-        let _ = self.tx.try_send(Request::Quit);
+        // A ready helper can be waiting indefinitely for requests. Disconnect it before joining.
+        drop(self.tx.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
+}
+fn is_cancelled(cancelled: Option<&AtomicBool>) -> bool {
+    cancelled.is_some_and(|signal| signal.load(Ordering::Acquire))
+}
+
+fn wait_for_ready(
+    ready: &Receiver<Result<(), String>>,
+    cancelled: Option<&AtomicBool>,
+    worker_cancelled: &AtomicBool,
+) -> Result<Result<(), String>, String> {
+    let started = std::time::Instant::now();
+    loop {
+        if is_cancelled(cancelled) {
+            worker_cancelled.store(true, Ordering::Release);
+            return Err("VoxLock startup cancelled".into());
+        }
+        let remaining = START_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            worker_cancelled.store(true, Ordering::Release);
+            return Err("VoxLock helper startup timed out".into());
+        }
+        match ready.recv_timeout(remaining.min(START_POLL_INTERVAL)) {
+            Ok(startup) => return Ok(startup),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                worker_cancelled.store(true, Ordering::Release);
+                return Err("VoxLock helper startup receiver closed".into());
+            }
+        }
+    }
+}
+
+fn cleanup_startup(
+    tx: SyncSender<Request>,
+    child: Arc<Mutex<Option<Child>>>,
+    worker: thread::JoinHandle<()>,
+) {
+    kill_and_reap(&child);
+    drop(tx);
+    let _ = worker.join();
 }
 fn absolute_env(name: &str) -> Result<PathBuf, String> {
     let path =
@@ -350,21 +470,22 @@ fn snapshot_reference(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn helper_loop(
-    python: &Path,
-    models: &Path,
-    reference: &Path,
+    launch: HelperLaunch,
     rx: Receiver<Request>,
     tx: SyncSender<Response>,
     ready: SyncSender<Result<(), String>>,
     holder: Arc<Mutex<Option<Child>>>,
 ) -> Result<(), String> {
-    let mut child = match Command::new(python)
+    if launch.cancelled.load(Ordering::Acquire) {
+        return Err("VoxLock startup cancelled".into());
+    }
+    let mut child = match Command::new(&launch.python)
         .arg("-I")
         .arg("-B")
         .arg("-c")
         .arg(include_str!("voxlock_helper.py"))
-        .env("OPENKRISP_VOXLOCK_MODELS", models)
-        .env("OPENKRISP_VOXLOCK_REFERENCE", reference)
+        .env("OPENKRISP_VOXLOCK_MODELS", &launch.models)
+        .env("OPENKRISP_VOXLOCK_REFERENCE", &launch.reference)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -388,6 +509,12 @@ fn helper_loop(
     *holder
         .lock()
         .map_err(|_| "VoxLock process mutex poisoned")? = Some(child);
+    // Startup cancellation can race process registration. The starter may have observed an
+    // empty holder before this assignment, so the worker also owns this post-registration reap.
+    if launch.cancelled.load(Ordering::Acquire) {
+        kill_and_reap(&holder);
+        return Err("VoxLock startup cancelled".into());
+    }
     let mut marker = [0; 5];
     let startup = output
         .read_exact(&mut marker)
@@ -399,9 +526,7 @@ fn helper_loop(
                 Err("VoxLock helper did not confirm enrollment".into())
             }
         });
-    ready
-        .send(startup.clone())
-        .map_err(|_| "VoxLock startup receiver dropped")?;
+    let _ = ready.send(startup.clone());
     if let Err(error) = startup {
         kill_and_reap(&holder);
         return Err(error);
@@ -455,7 +580,6 @@ fn helper_loop(
                     break;
                 }
             }
-            Request::Quit => break,
         }
     }
     kill_and_reap(&holder);
@@ -569,9 +693,12 @@ mod tests {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let child = Arc::new(Mutex::new(None));
         let result = helper_loop(
-            Path::new("/bin/sh"),
-            Path::new("/models"),
-            Path::new("/reference"),
+            HelperLaunch {
+                python: PathBuf::from("/bin/sh"),
+                models: PathBuf::from("/models"),
+                reference: PathBuf::from("/reference"),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
             request_rx,
             response_tx,
             ready_tx,
@@ -616,7 +743,7 @@ mod tests {
                 .expect("spawn stalled helper"),
         )));
         let mut stage = VoxLockStage {
-            tx: input_tx,
+            tx: Some(input_tx),
             rx: output_rx,
             worker: None,
             child: Arc::clone(&child),
@@ -650,7 +777,7 @@ mod tests {
                 .expect("spawn stalled helper"),
         )));
         let mut stage = VoxLockStage {
-            tx: input_tx,
+            tx: Some(input_tx),
             rx: output_rx,
             worker: None,
             child: Arc::clone(&child),
@@ -709,7 +836,7 @@ mod tests {
         let (output_tx, output_rx) = mpsc::sync_channel(1);
         let child = Arc::new(Mutex::new(None));
         let mut stage = VoxLockStage {
-            tx: input_tx,
+            tx: Some(input_tx),
             rx: output_rx,
             worker: None,
             child,
@@ -725,6 +852,100 @@ mod tests {
             })
             .expect("send");
         assert!(stage.receive().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_start_reaps_a_ready_but_idle_local_helper() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let directory = tempfile::tempdir().expect("test directory");
+        let models = directory.path().join("models");
+        fs::create_dir(&models).expect("models directory");
+        for model in [
+            "chunk_int8.onnx",
+            "enroll.onnx",
+            "wespeaker_en_voxceleb_resnet34_LM.onnx",
+        ] {
+            fs::write(models.join(model), []).expect("model file");
+        }
+        let reference = directory.path().join("reference.wav");
+        fs::write(&reference, [0_u8; 16]).expect("reference");
+        let pid_file = directory.path().join("helper.pid");
+        let helper = directory.path().join("ready-then-idle.sh");
+        fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\necho $$ > {:?}\nprintf READY\nexec sleep 60\n",
+                pid_file
+            ),
+        )
+        .expect("helper script");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("helper mode");
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = Arc::clone(&cancelled);
+        let pid_for_thread = pid_file.clone();
+        let setter = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !pid_for_thread.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(pid_for_thread.exists(), "fake helper was not started");
+            cancellation.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let error = match VoxLockStage::start_from_paths(
+            helper,
+            models,
+            reference,
+            Some(cancelled.as_ref()),
+        ) {
+            Ok(_) => panic!("cancelled startup must fail"),
+            Err(error) => error,
+        };
+        setter.join().expect("cancellation setter");
+        assert_eq!(error, "VoxLock startup cancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation was not bounded"
+        );
+
+        let pid = fs::read_to_string(pid_file)
+            .expect("helper pid")
+            .trim()
+            .parse::<libc::pid_t>()
+            .expect("numeric helper pid");
+        // The local shell's process lookup must fail after cleanup reaps the fake helper.
+        assert!(
+            !Command::new("/bin/sh")
+                .args(["-c", "kill -0 \"$1\"", "sh", &pid.to_string()])
+                .status()
+                .expect("inspect fake helper")
+                .success(),
+            "helper process leaked"
+        );
+    }
+
+    #[test]
+    fn latency_frame_count_is_exact() {
+        let (input_tx, _input_rx) = mpsc::sync_channel(1);
+        let (_output_tx, output_rx) = mpsc::sync_channel(1);
+        let stage = VoxLockStage {
+            tx: Some(input_tx),
+            rx: output_rx,
+            worker: None,
+            child: Arc::new(Mutex::new(None)),
+            converter: Converter::new(),
+            epoch: 0,
+            queued_epochs: VecDeque::new(),
+            playout: VecDeque::new(),
+        };
+        assert_eq!(stage.latency_frames_48k(), 7296);
+        assert_eq!(stage.latency(), Duration::from_millis(152));
     }
 
     /// File-backed stage driver. Input/output are exact raw f32le mono 48-kHz frames.

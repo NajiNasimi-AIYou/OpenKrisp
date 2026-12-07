@@ -135,6 +135,14 @@ meter::-moz-meter-bar { background: var(--accent); border-radius: 4px; }
 .microphone-test-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .microphone-test h3 { margin: 0; font-size: 14px; }
 .microphone-test > p { margin-top: 5px; font-size: 12px; }
+.microphone-test-mode { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; margin-top: 12px; }
+.microphone-test-mode label { font-size: 12px; font-weight: 600; }
+.microphone-test-mode select { width: auto; min-height: 32px; max-width: 172px; padding: 4px 28px 4px 8px; font-size: 12px; }
+.microphone-test-mode .hint { grid-column: 1 / -1; margin: 0; font-size: 12px; }
+@media (max-width: 420px) {
+  .microphone-test-mode { grid-template-columns: minmax(0, 1fr); }
+  .microphone-test-mode select { width: 100%; max-width: none; }
+}
 .microphone-test-close { min-height: 30px; padding: 4px 6px; }
 .microphone-test-action { margin-top: 10px; min-height: 36px; padding: 6px 10px; font-size: 12px; }
 .microphone-test-review { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }

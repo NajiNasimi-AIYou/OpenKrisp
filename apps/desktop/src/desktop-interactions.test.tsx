@@ -249,7 +249,8 @@ describe("real desktop controls", () => {
     expect(mocks.startRoute).toHaveBeenCalledWith(expect.objectContaining({
       routeId: "desktop-microphone", targetSpeakerIsolation: true,
     }));
-    expect(host.textContent).toContain("The microphone test compares noise reduction only");
+    expect(host.textContent).toContain("Record yourself speaking alone:");
+    expect(host.textContent).not.toContain("The microphone test compares noise reduction only");
     expect(host.querySelector('.voice-isolation-guide a')).toBeNull();
     expect(host.querySelector('.voice-isolation-guide pre')?.textContent).toContain("# Experimental voice lock");
   });

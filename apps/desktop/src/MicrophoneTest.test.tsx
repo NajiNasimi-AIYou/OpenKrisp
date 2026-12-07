@@ -32,6 +32,14 @@ function button(label: string) {
   return result;
 }
 async function click(label: string) { await act(async () => button(label).click()); }
+async function choosePreviewMode(value: "denoise" | "isolate") {
+  await act(async () => {
+    const select = host.querySelector<HTMLSelectElement>("#microphone-test-preview-mode");
+    if (!select) throw new Error("Missing preview mode selector");
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
 async function render(visible = true, available = true) {
   await act(async () => root.render(<I18nProvider><MicrophoneTest inputId="input-1" outputId="output-1" denoise={denoise} available={available} visible={visible} /></I18nProvider>));
 }
@@ -41,8 +49,8 @@ describe("MicrophoneTest", () => {
     await render();
     expect(apiMocks.startMicTest).not.toHaveBeenCalled();
     await click("Test microphone");
-    expect(host.textContent).toContain("Record up to 8 seconds");
-    expect(document.activeElement).toBe(button("Record 8-second sample"));
+    expect(host.textContent).toContain("compare the original with the selected preview");
+    expect(document.activeElement).toBe(host.querySelector("#microphone-test-preview-mode"));
     expect(apiMocks.startMicTest).not.toHaveBeenCalled();
     await click("Record 8-second sample");
     expect(apiMocks.startMicTest).toHaveBeenCalledWith({ inputId: "input-1", outputId: "output-1", denoise: { ...denoise, enabled: true } });
@@ -107,5 +115,56 @@ describe("MicrophoneTest", () => {
       inputId: "input-1", outputId: "output-1", denoise: { ...denoise, enabled: true },
     });
     expect(button("Stop recording")).toBeTruthy();
+  });
+
+  it("keeps isolation local to the test and requires native acknowledgement before reviewing it", async () => {
+    apiMocks.startMicTest.mockResolvedValue({ ...recording, targetSpeakerIsolation: true });
+    await render();
+    await click("Test microphone");
+    expect(host.querySelector<HTMLSelectElement>("#microphone-test-preview-mode")?.value).toBe("denoise");
+    await choosePreviewMode("isolate");
+    expect(host.textContent).toContain("Speak for a few seconds with another person speaking nearby");
+    await click("Record 8-second sample");
+    expect(apiMocks.startMicTest).toHaveBeenCalledWith({
+      inputId: "input-1", outputId: "output-1", denoise: { ...denoise, enabled: true }, targetSpeakerIsolation: true,
+    });
+  });
+
+  it("discards an isolation test if native does not acknowledge the requested mode", async () => {
+    apiMocks.startMicTest.mockResolvedValue(recording);
+    await render(); await click("Test microphone"); await choosePreviewMode("isolate");
+    await click("Record 8-second sample");
+    await Promise.resolve();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Keep my voice could not prepare");
+    expect(apiMocks.controlMicTest).toHaveBeenCalledWith("discard");
+  });
+
+  it("waits for a failed isolation discard before starting a retry", async () => {
+    let resolveDiscard: ((status: typeof ready) => void) | undefined;
+    apiMocks.startMicTest
+      .mockResolvedValueOnce(recording)
+      .mockResolvedValueOnce({ ...recording, targetSpeakerIsolation: true });
+    apiMocks.controlMicTest.mockImplementation((action: string) => action === "discard"
+      ? new Promise<typeof ready>((resolve) => { resolveDiscard = resolve; })
+      : Promise.resolve(ready));
+    await render(); await click("Test microphone"); await choosePreviewMode("isolate");
+    await click("Record 8-second sample");
+    expect(apiMocks.controlMicTest).toHaveBeenCalledWith("discard");
+    await click("Try again");
+    expect(apiMocks.startMicTest).toHaveBeenCalledOnce();
+    await act(async () => { resolveDiscard?.(ready); });
+    expect(apiMocks.startMicTest).toHaveBeenCalledTimes(2);
+    expect(apiMocks.startMicTest).toHaveBeenLastCalledWith({
+      inputId: "input-1", outputId: "output-1", denoise: { ...denoise, enabled: true }, targetSpeakerIsolation: true,
+    });
+  });
+
+  it("keeps an existing recording label truthful when selecting a different next preview mode", async () => {
+    apiMocks.startMicTest.mockResolvedValue({ ...ready, targetSpeakerIsolation: true });
+    await render(); await click("Test microphone"); await choosePreviewMode("isolate");
+    await click("Record 8-second sample");
+    expect(button("Voice isolated")).toBeTruthy();
+    await choosePreviewMode("denoise");
+    expect(button("Voice isolated")).toBeTruthy();
   });
 });

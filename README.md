@@ -92,6 +92,11 @@ does not download any of these automatically. It can leak or suppress speech and
 increase latency, so it is not a security or identity-verification feature. See
 [experimental voice-lock setup and benchmark limits](docs/VOICE_LOCK.md).
 
+After setup, open **Test microphone** under **Your microphone** and set
+**Preview mode** to **Keep my voice**. Select **Record 8-second sample** and
+speak while someone else talks nearby. Play **Original** and **Voice isolated**
+to compare the same temporary clip before using voice lock on a call.
+
 ## Local transcripts (optional)
 
 Transcription is a manual, local action: OpenKrisp never sends a recording to a

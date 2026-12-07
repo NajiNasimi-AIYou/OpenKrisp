@@ -43,7 +43,9 @@ pub use headless::{
 };
 pub use meeting_timeline::{MEETING_RATE, MeetingGap, MeetingTimeline};
 pub use metrics::RouteMetricsStore;
-pub use mic_test::{MicTestAction, MicTestController, MicTestPhase, MicTestStatus, MicTestVersion};
+pub use mic_test::{
+    MicTestAction, MicTestController, MicTestErrorCode, MicTestPhase, MicTestStatus, MicTestVersion,
+};
 pub use recovery::{
     RecoveryAction, RecoveryAttempt, RecoveryBudget, RouteRecoveryPolicy, audio_error_action,
     stream_issue_action,

@@ -395,6 +395,7 @@ fn mic_test_ipc_uses_camel_case_metadata_and_never_touches_live_routes_or_settin
         .expect("initial mic test status");
     assert_mic_test_metadata(&idle, &["idle"]);
     assert_eq!(idle["version"], "original");
+    assert_eq!(idle["targetSpeakerIsolation"], false);
 
     // These names cannot resolve to a physical device. The controller may report
     // preparing or its expected device-open error, but must never capture hardware.
@@ -409,6 +410,10 @@ fn mic_test_ipc_uses_camel_case_metadata_and_never_touches_live_routes_or_settin
         )
         .expect("camelCase mic test start IPC");
     assert_mic_test_metadata(&started, &["preparing", "recording", "error"]);
+    assert_eq!(
+        started["targetSpeakerIsolation"], false,
+        "the omitted flat invoke field defaults to false"
+    );
 
     let status = harness
         .invoke("get_mic_test_status", json!({}))
@@ -431,6 +436,23 @@ fn mic_test_ipc_uses_camel_case_metadata_and_never_touches_live_routes_or_settin
             .expect("discarded mic test remains idle"),
         discarded
     );
+
+    let isolation_started = harness
+        .invoke(
+            "start_mic_test",
+            json!({
+                "inputId": "test:unavailable-microphone",
+                "outputId": "test:unavailable-speaker",
+                "denoise": denoise_json(18.0),
+                "targetSpeakerIsolation": true,
+            }),
+        )
+        .expect("opt-in camelCase mic test start IPC");
+    assert_mic_test_metadata(&isolation_started, &["preparing", "recording", "error"]);
+    assert_eq!(isolation_started["targetSpeakerIsolation"], true);
+    let _ = harness
+        .invoke("control_mic_test", json!({ "action": "discard" }))
+        .expect("discard opt-in mic test");
 
     assert_eq!(
         harness
@@ -732,7 +754,15 @@ fn assert_mic_test_metadata(status: &Value, expected_phases: &[&str]) {
     let fields = status.as_object().expect("mic test status is an object");
     assert_eq!(
         fields.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["durationMs", "error", "phase", "positionMs", "version"],
+        [
+            "durationMs",
+            "error",
+            "errorCode",
+            "phase",
+            "positionMs",
+            "targetSpeakerIsolation",
+            "version",
+        ],
         "mic test IPC exposes only phase and playback metadata"
     );
     let phase = status["phase"].as_str().expect("phase is a string");
@@ -747,6 +777,16 @@ fn assert_mic_test_metadata(status: &Value, expected_phases: &[&str]) {
     assert!(status["positionMs"].is_u64());
     assert!(status["durationMs"].is_u64());
     assert!(status["error"].is_null() || status["error"].is_string());
+    assert!(
+        status["errorCode"].is_null()
+            || matches!(
+                status["errorCode"].as_str(),
+                Some(
+                    "voiceIsolationUnavailable" | "voiceIsolationFailed" | "insufficientVoiceAudio"
+                )
+            )
+    );
+    assert!(status["targetSpeakerIsolation"].is_boolean());
     assert_contains_no_pcm(status);
 }
 
