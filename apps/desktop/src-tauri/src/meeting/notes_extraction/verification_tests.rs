@@ -12,8 +12,8 @@ use reqwest::{Client, redirect::Policy};
 use serde_json::json;
 
 use super::{
-    ModelGroups, ModelItem, NoteGroups, PromptPart, Source, append_valid, valid_item,
-    verify_commitments_at,
+    InferenceProvider, ModelGroups, ModelItem, NoteGroups, PromptPart, Source, append_valid,
+    valid_item, verify_commitments_at,
 };
 use crate::meeting::transcription::Segment;
 
@@ -158,10 +158,11 @@ fn verifier_rejects_tentative_mislabeled_commitment_and_keeps_real_outcomes() {
         .block_on(verify_commitments_at(
             &client,
             "test-model",
+            &InferenceProvider::Ollama,
             &segments,
             &mut groups,
             &cancelled,
-            &url,
+            Some(&url),
         ))
         .expect("verifier response");
     let requests = worker.join().expect("verifier thread");

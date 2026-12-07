@@ -10,6 +10,7 @@ import { route, snapshot } from "./testFixtures";
 const mocks = vi.hoisted(() => ({
   getEngineSnapshot: vi.fn(), refreshAudioDevices: vi.fn(), startRoute: vi.fn(), stopRoute: vi.fn(),
   updateRouteSettings: vi.fn(), setRouteBypass: vi.fn(), getSettings: vi.fn(), saveSettings: vi.fn(), subscribe: vi.fn(),
+  getMeetingInferenceStatus: vi.fn(), setMeetingOpenAiKey: vi.fn(), deleteMeetingOpenAiKey: vi.fn(),
 }));
 vi.mock("./api", () => ({ api: mocks, subscribeToEngineEvents: mocks.subscribe }));
 import { App } from "./App";
@@ -46,6 +47,9 @@ beforeEach(() => {
   mocks.subscribe.mockResolvedValue(() => {});
   mocks.getSettings.mockImplementation(async () => structuredClone(saved));
   mocks.startRoute.mockResolvedValue({ routeId: "desktop-microphone" });
+  mocks.getMeetingInferenceStatus.mockResolvedValue({ openAiAvailable: true, openAiKeyConfigured: false });
+  mocks.setMeetingOpenAiKey.mockResolvedValue({ openAiAvailable: true, openAiKeyConfigured: true });
+  mocks.deleteMeetingOpenAiKey.mockResolvedValue({ openAiAvailable: true, openAiKeyConfigured: false });
   mocks.saveSettings.mockImplementation(async (request: SaveSettingsRequest) => {
     saved = { settings: structuredClone(request.settings), revision: request.revision, savedRevision: request.revision, loadWarning: null, writeError: null };
     return structuredClone(saved);
@@ -80,6 +84,23 @@ async function reconcile(next: EngineSnapshot) {
 }
 
 describe("real desktop controls", () => {
+  it("opens Meeting AI settings only on request, saves a masked key, and returns focus to Settings", async () => {
+    await render();
+    expect(mocks.getMeetingInferenceStatus).not.toHaveBeenCalled();
+    await click(button("Settings"));
+    expect(document.activeElement?.textContent).toBe("Settings");
+    expect(mocks.getMeetingInferenceStatus).toHaveBeenCalledOnce();
+    const key = field("OpenAI API key") as HTMLInputElement;
+    expect(key.type).toBe("password");
+    await change(key, "sk-test-secret");
+    await click(button("Save key"));
+    expect(mocks.setMeetingOpenAiKey).toHaveBeenCalledWith("sk-test-secret");
+    expect(key.value).toBe("");
+    await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(document.activeElement).toBe(button("Settings"));
+    expect(host.querySelector("#meeting-openai-key")).toBeNull();
+  });
+
   it("keeps the product voice-isolation control and restores keyboard focus and device choices after Help", async () => {
     await render();
     await change(field("Microphone"), "fake:input2");

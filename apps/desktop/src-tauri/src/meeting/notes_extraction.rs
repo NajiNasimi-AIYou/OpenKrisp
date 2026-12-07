@@ -33,7 +33,18 @@ const MAX_CHUNK_BYTES: usize = 10 * 1024;
 /// deliberately below the local model context/work queue limits; callers can surface this as a
 /// recoverable "shorten the meeting" failure rather than attempting unbounded map/reduce work.
 pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024;
+const MAX_CLOUD_TRANSCRIPT_SEGMENTS: usize = 8_192;
+const MAX_CLOUD_COMMITMENT_CANDIDATES: usize = 64;
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+const OPENAI_MODEL: &str = "gpt-6-luna";
+
+/// The inference destination is deliberately not serializable or printable: an API key must
+/// never enter persisted meeting data, telemetry, or a debug log.
+pub(crate) enum InferenceProvider {
+    Ollama,
+    OpenAi { api_key: String },
+}
 
 /// Answer a question using only canonical transcript passages as evidence.
 ///
@@ -42,9 +53,10 @@ const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 pub(crate) fn answer_question(
     segments: &[Segment],
     question: &str,
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
 ) -> Result<super::ask::MeetingAnswer, NotesError> {
-    question::answer_question(segments, question, cancelled)
+    question::answer_question(segments, question, provider, cancelled)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -78,6 +90,11 @@ pub(crate) enum NotesError {
     ProcessingFailed,
     Interrupted,
     NotesBusy,
+    OpenAiUnavailable,
+    OpenAiRejected,
+    OpenAiKeyRequired,
+    OpenAiConsentRequired,
+    OpenAiUnsupported,
 }
 
 impl std::fmt::Display for NotesError {
@@ -91,6 +108,11 @@ impl std::fmt::Display for NotesError {
             Self::ProcessingFailed => "Could not extract meeting notes.",
             Self::Interrupted => "Note extraction was interrupted.",
             Self::NotesBusy => "Another meeting note extraction is already processing.",
+            Self::OpenAiUnavailable => "OpenAI is unavailable.",
+            Self::OpenAiRejected => "OpenAI rejected the request.",
+            Self::OpenAiKeyRequired => "An OpenAI API key is required.",
+            Self::OpenAiConsentRequired => "OpenAI use requires consent.",
+            Self::OpenAiUnsupported => "OpenAI notes are not supported.",
         })
     }
 }
@@ -101,6 +123,7 @@ impl std::error::Error for NotesError {}
 /// model has been proven local by `/api/show` on loopback.
 pub(crate) fn extract(
     segments: &[Segment],
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
 ) -> Result<NoteGroups, NotesError> {
     if cancelled.load(Ordering::Acquire) {
@@ -109,13 +132,28 @@ pub(crate) fn extract(
     if segments.is_empty() {
         return Err(NotesError::TranscriptUnavailable);
     }
-    let model = configured_model()?;
-    extract_inner(segments, &model, cancelled)
+    if matches!(provider, InferenceProvider::OpenAi { .. }) && cloud_transcript_too_large(segments)
+    {
+        return Err(NotesError::TranscriptTooLarge);
+    }
+    extract_inner(segments, provider, cancelled)
+}
+
+/// Cloud notes have a strict preflight before constructing a client or allocating prompt chunks.
+/// Local recording processing deliberately retains its existing behavior for long meetings.
+fn cloud_transcript_too_large(segments: &[Segment]) -> bool {
+    segments.len() > MAX_CLOUD_TRANSCRIPT_SEGMENTS
+        || segments
+            .iter()
+            .try_fold(0usize, |total, segment| {
+                total.checked_add(segment.text.len()).ok_or(())
+            })
+            .map_or(true, |bytes| bytes > MAX_TRANSCRIPT_BYTES)
 }
 
 fn extract_inner(
     segments: &[Segment],
-    model: &str,
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
 ) -> Result<NoteGroups, NotesError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -130,19 +168,33 @@ fn extract_inner(
             .redirect(Policy::none())
             .no_proxy()
             .timeout(REQUEST_TIMEOUT)
+            .https_only(matches!(provider, InferenceProvider::OpenAi { .. }))
+            .retry(reqwest::retry::never())
             .build()
-            .map_err(|_| NotesError::ServiceUnavailable)?;
-        verify_local_model(&client, model, cancelled).await?;
+            .map_err(|_| provider_error(provider, NotesError::ServiceUnavailable))?;
+        let model = match provider {
+            InferenceProvider::Ollama => {
+                let model = configured_model()?;
+                verify_local_model(&client, &model, cancelled).await?;
+                model
+            }
+            InferenceProvider::OpenAi { api_key } => {
+                if api_key.trim().is_empty() {
+                    return Err(NotesError::OpenAiKeyRequired);
+                }
+                OPENAI_MODEL.to_owned()
+            }
+        };
         let mut groups = NoteGroups::default();
         for chunk in bounded_chunks(segments) {
             interrupted(cancelled)?;
-            let result = ask_chunk(&client, model, &chunk, cancelled).await?;
+            let result = ask_chunk(&client, &model, provider, &chunk, cancelled).await?;
             interrupted(cancelled)?;
             append_valid(&mut groups, result, segments, &chunk);
         }
         deduplicate(&mut groups);
-        verify_commitments(&client, model, segments, &mut groups, cancelled).await?;
-        groups.summary = summary::summarize(&client, model, segments, cancelled).await?;
+        verify_commitments(&client, &model, provider, segments, &mut groups, cancelled).await?;
+        groups.summary = summary::summarize(&client, &model, provider, segments, cancelled).await?;
         Ok(groups)
     })
 }
@@ -287,6 +339,7 @@ fn utf8_parts(text: &str, maximum: usize) -> Vec<&str> {
 async fn ask_chunk(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     chunk: &[PromptPart],
     cancelled: &AtomicBool,
 ) -> Result<ModelGroups, NotesError> {
@@ -295,32 +348,155 @@ async fn ask_chunk(
         .map(|part| format!("[{}] {}", part.index, part.text))
         .collect::<Vec<_>>()
         .join("\n");
-    let request = json!({
-        "model": model,
-        "stream": false,
-        "options": { "temperature": 0, "num_ctx": 8192, "num_predict": 2048 },
-        "format": response_schema(),
-        "messages": [
-            { "role": "system", "content": "Extract only facts explicitly stated in the supplied transcript. Never use outside knowledge or invent details. Give each item exactly one kind: decision = an explicit final choice, approval, or commitment; action = an explicit future action, assignment, or promise; proposal = a suggestion, possibility, condition, question, or tentative idea; context = another factual point. A proposal is never a decision or action. Example: 'We approved option B' is decision; 'Ravi will send it Tuesday' is action with explicitOwner Ravi and explicitDeadline Tuesday; 'Could we explore option C?' is proposal. For every item provide one cited segmentIndex and an exact, contiguous evidence phrase from that segment. Only provide explicitOwner and explicitDeadline when stated in that evidence." },
-            { "role": "user", "content": format!("Transcript segments:\n{transcript}") }
-        ]
-    });
-    let response = cancellable(
-        client.post(ollama_url("/api/chat")).json(&request).send(),
-        cancelled,
-    )
-    .await?
-    .map_err(|_| NotesError::ServiceUnavailable)?;
+    let content = infer_content(client, model, provider, InferencePrompt {
+        system: "Extract only facts explicitly stated in the supplied transcript. Never use outside knowledge or invent details. Give each item exactly one kind: decision = an explicit final choice, approval, or commitment; action = an explicit future action, assignment, or promise; proposal = a suggestion, possibility, condition, question, or tentative idea; context = another factual point. A proposal is never a decision or action. Example: 'We approved option B' is decision; 'Ravi will send it Tuesday' is action with explicitOwner Ravi and explicitDeadline Tuesday; 'Could we explore option C?' is proposal. For every item provide one cited segmentIndex and an exact, contiguous evidence phrase from that segment. Only provide explicitOwner and explicitDeadline when stated in that evidence.",
+        user: format!("Transcript segments:\n{transcript}"), schema: response_schema(), max_output_tokens: 2048,
+    }, cancelled).await?;
+    serde_json::from_str(&content).map_err(|_| NotesError::ProcessingFailed)
+}
+
+fn provider_error(provider: &InferenceProvider, local: NotesError) -> NotesError {
+    match provider {
+        InferenceProvider::Ollama => local,
+        InferenceProvider::OpenAi { .. } => NotesError::OpenAiUnavailable,
+    }
+}
+
+fn inference_client(provider: &InferenceProvider) -> Result<Client, NotesError> {
+    Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .timeout(REQUEST_TIMEOUT)
+        .https_only(matches!(provider, InferenceProvider::OpenAi { .. }))
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| provider_error(provider, NotesError::ServiceUnavailable))
+}
+
+async fn inference_model(
+    client: &Client,
+    provider: &InferenceProvider,
+    cancelled: &AtomicBool,
+) -> Result<String, NotesError> {
+    match provider {
+        InferenceProvider::Ollama => {
+            let model = configured_model()?;
+            verify_local_model(client, &model, cancelled).await?;
+            Ok(model)
+        }
+        InferenceProvider::OpenAi { api_key } if api_key.trim().is_empty() => {
+            Err(NotesError::OpenAiKeyRequired)
+        }
+        InferenceProvider::OpenAi { .. } => Ok(OPENAI_MODEL.to_owned()),
+    }
+}
+
+/// The sole cloud adapter. It uses a fixed HTTPS origin, ignores proxies/redirects at client
+/// construction, never retries, and maps every transport or response failure to a safe code.
+struct InferencePrompt<'a> {
+    system: &'a str,
+    user: String,
+    schema: Value,
+    max_output_tokens: u32,
+}
+
+async fn infer_content(
+    client: &Client,
+    model: &str,
+    provider: &InferenceProvider,
+    prompt: InferencePrompt<'_>,
+    cancelled: &AtomicBool,
+) -> Result<String, NotesError> {
+    infer_content_at(client, model, provider, prompt, cancelled, None).await
+}
+
+async fn infer_content_at(
+    client: &Client,
+    model: &str,
+    provider: &InferenceProvider,
+    prompt: InferencePrompt<'_>,
+    cancelled: &AtomicBool,
+    ollama_endpoint: Option<&str>,
+) -> Result<String, NotesError> {
+    interrupted(cancelled)?;
+    // Q&A historically uses a larger local context and Ollama's compact JSON mode; preserve
+    // that budget while OpenAI always receives the strict JSON schema below.
+    let ollama_format = if prompt.max_output_tokens == 128 {
+        json!("json")
+    } else {
+        prompt.schema.clone()
+    };
+    let ollama_context = if prompt.max_output_tokens == 128 {
+        16_384
+    } else {
+        8_192
+    };
+    let request = match provider {
+        InferenceProvider::Ollama => client.post(ollama_endpoint.unwrap_or(&ollama_url("/api/chat"))).json(&json!({
+            "model": model, "stream": false,
+            "options": { "temperature": 0, "num_ctx": ollama_context, "num_predict": prompt.max_output_tokens },
+            "format": ollama_format,
+            "messages": [{"role":"system","content":prompt.system},{"role":"user","content":prompt.user}]
+        })),
+        InferenceProvider::OpenAi { api_key } => {
+            if api_key.trim().is_empty() {
+                return Err(NotesError::OpenAiKeyRequired);
+            }
+            client.post(OPENAI_RESPONSES_URL).bearer_auth(api_key).json(&openai_request_body(prompt.system, &prompt.user, prompt.schema, prompt.max_output_tokens))
+        }
+    };
+    let response = cancellable(request.send(), cancelled)
+        .await?
+        .map_err(|_| provider_error(provider, NotesError::ServiceUnavailable))?;
     if !response.status().is_success() {
-        return Err(NotesError::ProcessingFailed);
+        return Err(match provider {
+            InferenceProvider::Ollama => NotesError::ProcessingFailed,
+            InferenceProvider::OpenAi { .. } => NotesError::OpenAiRejected,
+        });
     }
     let body = read_capped(response, cancelled).await?;
-    let response: ChatResponse =
-        serde_json::from_slice(&body).map_err(|_| NotesError::ProcessingFailed)?;
-    if response.message.content.len() > MAX_RESPONSE_BYTES {
-        return Err(NotesError::ProcessingFailed);
+    match provider {
+        InferenceProvider::Ollama => {
+            let response: ChatResponse =
+                serde_json::from_slice(&body).map_err(|_| NotesError::ProcessingFailed)?;
+            (response.message.content.len() <= MAX_RESPONSE_BYTES)
+                .then_some(response.message.content)
+                .ok_or(NotesError::ProcessingFailed)
+        }
+        InferenceProvider::OpenAi { .. } => openai_output(&body),
     }
-    serde_json::from_str(&response.message.content).map_err(|_| NotesError::ProcessingFailed)
+}
+
+fn openai_request_body(system: &str, user: &str, schema: Value, max_output_tokens: u32) -> Value {
+    json!({
+        "model": OPENAI_MODEL, "store": false, "tools": [],
+        "reasoning": {"effort":"none"}, "max_output_tokens": max_output_tokens,
+        "input": [{"role":"system","content":system},{"role":"user","content":user}],
+        "text": {"format":{"type":"json_schema","name":"meeting_notes","strict":true,"schema":schema}}
+    })
+}
+
+fn openai_output(body: &[u8]) -> Result<String, NotesError> {
+    let response: Value = serde_json::from_slice(body).map_err(|_| NotesError::OpenAiRejected)?;
+    if response.get("status").and_then(Value::as_str) != Some("completed") {
+        return Err(NotesError::OpenAiRejected);
+    }
+    let text = response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        .find_map(|part| {
+            (part.get("type").and_then(Value::as_str) == Some("output_text"))
+                .then(|| part.get("text").and_then(Value::as_str))
+                .flatten()
+        })
+        .ok_or(NotesError::OpenAiRejected)?;
+    (text.len() <= MAX_RESPONSE_BYTES)
+        .then(|| text.to_owned())
+        .ok_or(NotesError::OpenAiRejected)
 }
 
 /// Race a local request/read against cancellation. Dropping the losing future closes its local
@@ -502,28 +678,22 @@ struct Confirmed {
 async fn verify_commitments(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     segments: &[Segment],
     groups: &mut NoteGroups,
     cancelled: &AtomicBool,
 ) -> Result<(), NotesError> {
-    verify_commitments_at(
-        client,
-        model,
-        segments,
-        groups,
-        cancelled,
-        &ollama_url("/api/chat"),
-    )
-    .await
+    verify_commitments_at(client, model, provider, segments, groups, cancelled, None).await
 }
 
 async fn verify_commitments_at(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     segments: &[Segment],
     groups: &mut NoteGroups,
     cancelled: &AtomicBool,
-    verification_url: &str,
+    verification_url: Option<&str>,
 ) -> Result<(), NotesError> {
     let mut candidates = Vec::new();
     for item in &groups.decisions {
@@ -534,6 +704,11 @@ async fn verify_commitments_at(
     }
     candidates.sort();
     candidates.dedup();
+    if matches!(provider, InferenceProvider::OpenAi { .. })
+        && candidates.len() > MAX_CLOUD_COMMITMENT_CANDIDATES
+    {
+        return Err(NotesError::TranscriptTooLarge);
+    }
     let mut confirmed = HashSet::new();
     // One candidate per request keeps source/context, system prompt, JSON schema and output
     // comfortably below the configured 8192-token context without relying on tokenizer guesses.
@@ -558,15 +733,12 @@ async fn verify_commitments_at(
             .collect::<Vec<_>>()
             .join("\n");
         let schema = json!({"type":"object","additionalProperties":false,"properties":{"confirmed":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"integer","minimum":0},"kind":{"type":"string","enum":["decision","action"]}},"required":["id","kind"]}}},"required":["confirmed"]});
-        let request = client.post(verification_url).json(&json!({"model":model,"stream":false,"options":{"temperature":0,"num_ctx":8192,"num_predict":512},"format":schema,"messages":[{"role":"system","content":"Independently verify proposed commitments using only cited text and immediate context. Confirm only an explicit final decision/approval/commitment or an explicit assigned/promised future action. Reject suggestions, maybes, questions, conditions, and unresolved options in every language. Return only confirmed entries."},{"role":"user","content":evidence}]})).send();
-        let response = cancellable(request, cancelled)
-            .await?
-            .map_err(|_| NotesError::ServiceUnavailable)?;
-        let body = read_capped(response, cancelled).await?;
-        let chat: ChatResponse =
-            serde_json::from_slice(&body).map_err(|_| NotesError::ProcessingFailed)?;
-        let verdict: Verification = serde_json::from_str(&chat.message.content)
-            .map_err(|_| NotesError::ProcessingFailed)?;
+        let content = infer_content_at(client, model, provider, InferencePrompt {
+            system: "Independently verify proposed commitments using only cited text and immediate context. Confirm only an explicit final decision/approval/commitment or an explicit assigned/promised future action. Reject suggestions, maybes, questions, conditions, and unresolved options in every language. Return only confirmed entries.",
+            user: evidence, schema, max_output_tokens: 512,
+        }, cancelled, verification_url).await?;
+        let verdict: Verification =
+            serde_json::from_str(&content).map_err(|_| NotesError::ProcessingFailed)?;
         for result in verdict.confirmed {
             if let Some(candidate) = part.get(result.id)
                 && candidate.1 == result.kind
@@ -664,11 +836,54 @@ mod tests {
     }
 
     #[test]
+    fn openai_wire_body_is_private_and_strict() {
+        let body = openai_request_body("system", "transcript", response_schema(), 128);
+        assert_eq!(body["model"], OPENAI_MODEL);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["tools"], json!([]));
+        assert_eq!(body["reasoning"]["effort"], "none");
+        assert_eq!(body["text"]["format"]["type"], "json_schema");
+        assert_eq!(body["text"]["format"]["strict"], true);
+        assert_eq!(OPENAI_RESPONSES_URL, "https://api.openai.com/v1/responses");
+    }
+
+    #[test]
+    fn openai_response_requires_completed_status_and_output_text() {
+        let completed = br#"{"status":"completed","output":[{"content":[{"type":"output_text","text":"{\"items\":[]}"}]}]}"#;
+        assert_eq!(openai_output(completed).as_deref(), Ok("{\"items\":[]}"));
+        let refused = br#"{"status":"incomplete","output":[]}"#;
+        assert!(matches!(
+            openai_output(refused),
+            Err(NotesError::OpenAiRejected)
+        ));
+    }
+
+    #[test]
     fn cancellation_wins_while_worker_is_waiting() {
         let cancelled = AtomicBool::new(true);
         assert!(matches!(
-            extract(&[segment("hello")], &cancelled),
+            extract(&[segment("hello")], &InferenceProvider::Ollama, &cancelled),
             Err(NotesError::Interrupted)
+        ));
+    }
+
+    #[test]
+    fn cloud_notes_reject_oversized_transcript_before_key_or_client_work() {
+        let cancelled = AtomicBool::new(false);
+        let provider = InferenceProvider::OpenAi {
+            api_key: String::new(),
+        };
+        let bytes = vec![segment(&"x".repeat(MAX_TRANSCRIPT_BYTES + 1))];
+        assert!(matches!(
+            extract(&bytes, &provider, &cancelled),
+            Err(NotesError::TranscriptTooLarge)
+        ));
+        let segments = (0..=MAX_CLOUD_TRANSCRIPT_SEGMENTS)
+            .map(|_| segment(""))
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            extract(&segments, &provider, &cancelled),
+            Err(NotesError::TranscriptTooLarge)
         ));
     }
 
@@ -681,7 +896,8 @@ mod tests {
             segment("Maybe we could add a dashboard later."),
         ];
         let cancelled = AtomicBool::new(false);
-        let notes = extract(&segments, &cancelled).expect("local qwen model result");
+        let notes = extract(&segments, &InferenceProvider::Ollama, &cancelled)
+            .expect("local qwen model result");
         let all = notes
             .summary
             .iter()

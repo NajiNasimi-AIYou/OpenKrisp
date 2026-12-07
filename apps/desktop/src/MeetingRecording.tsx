@@ -1,8 +1,9 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type MeetingAskError, type MeetingAskResult, type MeetingNotes, type MeetingRecordingStatus, type MeetingRecordingSummary, type MeetingTranscript } from "./api";
+import { api, type MeetingAskError, type MeetingAskResult, type MeetingInferenceProvider, type MeetingInferenceSelection, type MeetingInferenceStatus, type MeetingNotes, type MeetingNotesError, type MeetingRecordingStatus, type MeetingRecordingSummary, type MeetingTranscript } from "./api";
 import { useI18n } from "./i18n";
 import { deriveMeetingInsights } from "./meetingInsights";
+import type { MessageId } from "./locales/en";
 
 const idleStatus: MeetingRecordingStatus = {
   phase: "idle", youAvailable: false, remoteAvailable: false, you: false, remote: false,
@@ -24,17 +25,23 @@ const transcriptStateKey = {
   failed: "meeting.transcriptStateFailed",
 } as const;
 
-const notesErrorKey = {
+const notesErrorKey: Record<Exclude<MeetingNotesError, null>, MessageId> = {
   transcriptUnavailable: "meeting.notesTranscriptUnavailable",
+  transcriptTooLarge: "meeting.notesTranscriptTooLarge",
   serviceUnavailable: "meeting.notesServiceUnavailable",
   modelMissing: "meeting.notesModelMissing",
   remoteModel: "meeting.notesRemoteModel",
   processingFailed: "meeting.notesProcessingFailed",
   interrupted: "meeting.notesInterrupted",
   notesBusy: "meeting.notesBusy",
+  openAiUnavailable: "meeting.openAiUnavailable",
+  openAiRejected: "meeting.openAiRejected",
+  openAiKeyRequired: "meeting.openAiKeyRequired",
+  openAiConsentRequired: "meeting.openAiConsentRequired",
+  openAiUnsupported: "meeting.openAiUnsupported",
 } as const;
 
-const askErrorKey: Record<MeetingAskError, "meeting.askInvalidQuestion" | "meeting.askTranscriptUnavailable" | "meeting.askTranscriptTooLarge" | "meeting.askServiceUnavailable" | "meeting.askModelMissing" | "meeting.askRemoteModel" | "meeting.askProcessingFailed" | "meeting.askInterrupted" | "meeting.askBusy"> = {
+const askErrorKey: Record<MeetingAskError, MessageId> = {
   invalidQuestion: "meeting.askInvalidQuestion",
   transcriptUnavailable: "meeting.askTranscriptUnavailable",
   transcriptTooLarge: "meeting.askTranscriptTooLarge",
@@ -44,6 +51,11 @@ const askErrorKey: Record<MeetingAskError, "meeting.askInvalidQuestion" | "meeti
   processingFailed: "meeting.askProcessingFailed",
   interrupted: "meeting.askInterrupted",
   busy: "meeting.askBusy",
+  openAiUnavailable: "meeting.openAiUnavailable",
+  openAiRejected: "meeting.openAiRejected",
+  openAiKeyRequired: "meeting.openAiKeyRequired",
+  openAiConsentRequired: "meeting.openAiConsentRequired",
+  openAiUnsupported: "meeting.openAiUnsupported",
 };
 
 function duration(ms: number) {
@@ -56,7 +68,7 @@ function sourceLabel(summary: Pick<MeetingRecordingSummary, "you" | "remote">, t
   return summary.you ? t("meeting.sourceYou") : t("meeting.sourceRemote");
 }
 
-export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
+export function MeetingRecording({ helpOpen, onOpenMeetingSettings, inferenceSettingsVersion }: { helpOpen: boolean; onOpenMeetingSettings?: () => void; inferenceSettingsVersion?: number }) {
   const { t, language } = useI18n();
   const [status, setStatus] = useState(idleStatus);
   const [you, setYou] = useState(false);
@@ -78,6 +90,11 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   const [askResult, setAskResult] = useState<MeetingAskResult | null>(null);
   const [askError, setAskError] = useState<MeetingAskError | null>(null);
   const [asking, setAsking] = useState(false);
+  const [inferenceStatus, setInferenceStatus] = useState<MeetingInferenceStatus | null>(null);
+  const [inferenceLoading, setInferenceLoading] = useState(false);
+  const [provider, setProvider] = useState<MeetingInferenceProvider>("openAi");
+  const [transcriptConsent, setTranscriptConsent] = useState<{ action: "notes" | "ask"; id: string; question?: string } | null>(null);
+  const [providerError, setProviderError] = useState<MeetingAskError | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
   const audio = useRef<HTMLAudioElement>(null);
   const sequence = useRef(0);
@@ -312,24 +329,28 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   }
 
   async function revealNotes(item: MeetingRecordingSummary) {
-    if (expandedNotes === item.id) { setExpandedNotes(null); return; }
+    if (expandedNotes === item.id) { setTranscriptConsent(null); setExpandedNotes(null); return; }
+    setTranscriptConsent(null);
     setExpandedNotes(item.id);
+    void loadInferenceStatus();
     if (notes[item.id]) return;
     await loadNotes(item);
   }
 
   async function createNotes(item: MeetingRecordingSummary) {
     if (busy) return;
+    const selection = inferenceSelection({ action: "notes", id: item.id });
+    if (!selection) return;
     const request = (notesRequest.current[item.id] ?? 0) + 1;
     notesRequest.current[item.id] = request;
     setBusy(true); setError(null);
     try {
-      const nextNotes = await api.startMeetingNotes(item.id);
+      const nextNotes = await api.startMeetingNotes({ id: item.id, selection });
       if (mounted.current && notesRequest.current[item.id] === request && items.some(({ id }) => id === item.id)) setNotes((current) => ({ ...current, [item.id]: nextNotes }));
     } catch (reason) {
       if (mounted.current && notesRequest.current[item.id] === request && items.some(({ id }) => id === item.id)) {
         const code = typeof reason === "object" && reason && "code" in reason ? (reason as { code?: string }).code : undefined;
-        setNotes((current) => ({ ...current, [item.id]: { state: "failed", summary: [], decisions: [], actionItems: [], error: code === "notesBusy" ? "notesBusy" : "processingFailed" } }));
+        setNotes((current) => ({ ...current, [item.id]: { state: "failed", summary: [], decisions: [], actionItems: [], error: code && code in notesErrorKey ? code as MeetingNotesError : "processingFailed" } }));
       }
     } finally { if (mounted.current) setBusy(false); }
   }
@@ -346,11 +367,14 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
       resetAsk();
       setExpandedAsk(null);
       setAskQuestion("");
+      setTranscriptConsent(null);
       return;
     }
     resetAsk();
+    setTranscriptConsent(null);
     setExpandedAsk(item.id);
     setAskQuestion("");
+    void loadInferenceStatus();
     if (!transcripts[item.id]) await loadTranscript(item);
   }
 
@@ -363,10 +387,12 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   async function ask(item: MeetingRecordingSummary) {
     const question = askQuestion.trim();
     if (asking || !question || Array.from(question).length > 2000) return;
+    const selection = inferenceSelection({ action: "ask", id: item.id, question });
+    if (!selection) return;
     const request = ++askRequest.current;
     setAsking(true); setAskError(null); setAskResult(null);
     try {
-      const result = await api.askMeeting({ id: item.id, question });
+      const result = await api.askMeeting({ id: item.id, question, selection });
       if (mounted.current && askRequest.current === request && expandedAsk === item.id && items.some(({ id }) => id === item.id)) setAskResult(result);
     } catch (reason) {
       const code = typeof reason === "object" && reason && "code" in reason ? (reason as { code?: string }).code : undefined;
@@ -375,6 +401,35 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
       if (mounted.current && askRequest.current === request) setAsking(false);
     }
   }
+
+  async function loadInferenceStatus() {
+    if (inferenceLoading) return;
+    setInferenceLoading(true); setProviderError(null);
+    try {
+      const next = await api.getMeetingInferenceStatus();
+      if (!mounted.current) return;
+      setInferenceStatus(next);
+      setProvider(next.openAiAvailable ? "openAi" : "ollama");
+    } catch {
+      if (mounted.current) setProviderError("openAiUnavailable");
+    } finally { if (mounted.current) setInferenceLoading(false); }
+  }
+
+  function inferenceSelection(target: { action: "notes" | "ask"; id: string; question?: string }): MeetingInferenceSelection | null {
+    if (provider === "ollama") return { provider: "ollama" };
+    if (!inferenceStatus?.openAiAvailable) { setProviderError("openAiUnavailable"); return null; }
+    if (!inferenceStatus.openAiKeyConfigured) { setProviderError("openAiKeyRequired"); return null; }
+    if (transcriptConsent?.action !== target.action || transcriptConsent.id !== target.id || transcriptConsent.question !== target.question) { setProviderError("openAiConsentRequired"); return null; }
+    setTranscriptConsent(null);
+    return { provider: "openAi", transcriptConsent: true };
+  }
+
+  const previousSettingsVersion = useRef(inferenceSettingsVersion);
+  useEffect(() => {
+    if (previousSettingsVersion.current === inferenceSettingsVersion) return;
+    previousSettingsVersion.current = inferenceSettingsVersion;
+    void loadInferenceStatus();
+  }, [inferenceSettingsVersion]);
 
   const transcriptFor = (item: MeetingRecordingSummary) => transcripts[item.id] ?? { state: item.transcriptState ?? "notStarted", segments: [], error: null } as MeetingTranscript;
 
@@ -446,6 +501,13 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
           askResult={expandedAsk === item.id ? askResult : null}
           askError={expandedAsk === item.id ? askError : null}
           asking={expandedAsk === item.id && asking}
+          inferenceStatus={inferenceStatus}
+          inferenceLoading={inferenceLoading}
+          provider={provider}
+          notesTranscriptConsent={transcriptConsent?.action === "notes" && transcriptConsent.id === item.id}
+          askTranscriptConsent={transcriptConsent?.action === "ask" && transcriptConsent.id === item.id && transcriptConsent.question === askQuestion.trim()}
+          providerError={providerError}
+          onOpenMeetingSettings={onOpenMeetingSettings}
           confirming={confirming === item.id}
           playing={playing === item.id}
           activeSegment={activeSegment}
@@ -462,8 +524,11 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
           onRefreshNotes={() => void loadNotes(item)}
           onAsk={() => void revealAsk(item)}
           onInsights={() => void revealInsights(item)}
-          onAskQuestionChange={(question) => { if (expandedAsk === item.id) { resetAsk(); setAskQuestion(question); } }}
+          onAskQuestionChange={(question) => { if (expandedAsk === item.id) { resetAsk(); setTranscriptConsent(null); setAskQuestion(question); } }}
           onSubmitAsk={() => void ask(item)}
+          onProviderChange={(nextProvider) => { setProvider(nextProvider); setProviderError(null); setTranscriptConsent(null); }}
+          onNotesTranscriptConsentChange={(consent) => { setTranscriptConsent(consent ? { action: "notes", id: item.id } : null); setProviderError(null); }}
+          onAskTranscriptConsentChange={(consent) => { setTranscriptConsent(consent ? { action: "ask", id: item.id, question: askQuestion.trim() } : null); setProviderError(null); }}
           onConfirmDelete={() => setConfirming(item.id)}
           onCancelDelete={() => setConfirming(null)}
           onDelete={() => void remove(item)}
@@ -513,14 +578,16 @@ interface MeetingHistoryItemProps {
   insightsLoading: boolean;
   notes?: MeetingNotes; notesExpanded: boolean; confirming: boolean; playing: boolean; activeSegment: string | null;
   askExpanded: boolean; askQuestion: string; askResult: MeetingAskResult | null; askError: MeetingAskError | null; asking: boolean;
+  inferenceStatus: MeetingInferenceStatus | null; inferenceLoading: boolean; provider: MeetingInferenceProvider; notesTranscriptConsent: boolean; askTranscriptConsent: boolean; providerError: MeetingAskError | null; onOpenMeetingSettings?: () => void;
   insightsExpanded: boolean;
   busy: boolean; t: Translate; onPlay: () => void; onTranscript: () => void; onCreateTranscript: () => void;
   onPlayPassage: PlayPassage; onRefreshTranscript: () => void; onOpenTranscript: () => void; onNotes: () => void; onCreateNotes: () => void;
   onRefreshNotes: () => void; onConfirmDelete: () => void; onCancelDelete: () => void; onDelete: () => void;
   onAsk: () => void; onInsights: () => void; onAskQuestionChange: (question: string) => void; onSubmitAsk: () => void;
+  onProviderChange: (provider: MeetingInferenceProvider) => void; onNotesTranscriptConsentChange: (consent: boolean) => void; onAskTranscriptConsentChange: (consent: boolean) => void;
 }
 
-function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, insightsLoading, notes, notesExpanded, askExpanded, insightsExpanded, askQuestion, askResult, askError, asking, confirming, playing, activeSegment, busy, t, onPlay, onTranscript, onCreateTranscript, onPlayPassage, onRefreshTranscript, onOpenTranscript, onNotes, onCreateNotes, onRefreshNotes, onAsk, onInsights, onAskQuestionChange, onSubmitAsk, onConfirmDelete, onCancelDelete, onDelete }: MeetingHistoryItemProps) {
+function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, insightsLoading, notes, notesExpanded, askExpanded, insightsExpanded, askQuestion, askResult, askError, asking, inferenceStatus, inferenceLoading, provider, notesTranscriptConsent, askTranscriptConsent, providerError, onOpenMeetingSettings, confirming, playing, activeSegment, busy, t, onPlay, onTranscript, onCreateTranscript, onPlayPassage, onRefreshTranscript, onOpenTranscript, onNotes, onCreateNotes, onRefreshNotes, onAsk, onInsights, onAskQuestionChange, onSubmitAsk, onProviderChange, onNotesTranscriptConsentChange, onAskTranscriptConsentChange, onConfirmDelete, onCancelDelete, onDelete }: MeetingHistoryItemProps) {
   return <li className="meeting-item">
     <div className="meeting-item-details">
       <strong>{new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }).format(item.startedAtMs)}</strong>
@@ -539,8 +606,8 @@ function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, in
       {confirming ? <><span className="meeting-confirm">{t("meeting.deleteConfirm")}</span><button className="secondary" disabled={busy} onClick={onDelete}>{t("meeting.delete")}</button><button className="text-button" onClick={onCancelDelete}>{t("meeting.cancel")}</button></> : <button className="text-button" disabled={busy} onClick={onConfirmDelete}>{t("meeting.delete")}</button>}
     </div>
     {transcriptExpanded ? <Transcript item={item} transcript={transcript} activeSegment={activeSegment} busy={busy} t={t} onCreate={onCreateTranscript} onPlay={onPlayPassage} onRefresh={onRefreshTranscript} /> : null}
-    {notesExpanded ? <Notes item={item} notes={notes} activeSegment={activeSegment} busy={busy} t={t} onCreate={onCreateNotes} onPlay={onPlayPassage} onRefresh={onRefreshNotes} /> : null}
-    {askExpanded ? <Ask item={item} question={askQuestion} result={askResult} error={askError} asking={asking} transcript={transcript} busy={busy} activeSegment={activeSegment} t={t} onQuestionChange={onAskQuestionChange} onSubmit={onSubmitAsk} onCreateTranscript={onCreateTranscript} onRefreshTranscript={onRefreshTranscript} onOpenTranscript={onOpenTranscript} onPlay={onPlayPassage} /> : null}
+    {notesExpanded ? <Notes item={item} notes={notes} activeSegment={activeSegment} busy={busy} t={t} onCreate={onCreateNotes} onPlay={onPlayPassage} onRefresh={onRefreshNotes} inferenceStatus={inferenceStatus} inferenceLoading={inferenceLoading} provider={provider} transcriptConsent={notesTranscriptConsent} providerError={providerError} onOpenMeetingSettings={onOpenMeetingSettings} onProviderChange={onProviderChange} onTranscriptConsentChange={onNotesTranscriptConsentChange} /> : null}
+    {askExpanded ? <Ask item={item} question={askQuestion} result={askResult} error={askError} asking={asking} transcript={transcript} busy={busy} activeSegment={activeSegment} t={t} onQuestionChange={onAskQuestionChange} onSubmit={onSubmitAsk} onCreateTranscript={onCreateTranscript} onRefreshTranscript={onRefreshTranscript} onOpenTranscript={onOpenTranscript} onPlay={onPlayPassage} inferenceStatus={inferenceStatus} inferenceLoading={inferenceLoading} provider={provider} transcriptConsent={askTranscriptConsent} providerError={providerError} onOpenMeetingSettings={onOpenMeetingSettings} onProviderChange={onProviderChange} onTranscriptConsentChange={onAskTranscriptConsentChange} /> : null}
     {insightsExpanded ? <Insights item={item} language={language} transcript={transcript} loading={insightsLoading} activeSegment={activeSegment} busy={busy} t={t} onCreateTranscript={onCreateTranscript} onRefreshTranscript={onRefreshTranscript} onPlay={onPlayPassage} /> : null}
   </li>;
 }
@@ -618,36 +685,37 @@ function Insights({ item, language, transcript, loading, activeSegment, busy, t,
   </section>;
 }
 
-interface NotesProps { item: MeetingRecordingSummary; notes?: MeetingNotes; activeSegment: string | null; busy: boolean; t: Translate; onCreate: () => void; onPlay: PlayPassage; onRefresh: () => void; }
+interface ProviderProps { inferenceStatus: MeetingInferenceStatus | null; inferenceLoading: boolean; provider: MeetingInferenceProvider; transcriptConsent: boolean; providerError: MeetingAskError | null; t: Translate; onProviderChange: (provider: MeetingInferenceProvider) => void; onTranscriptConsentChange: (consent: boolean) => void; onOpenMeetingSettings?: () => void; action: "notes" | "ask"; }
+interface NotesProps extends Omit<ProviderProps, "action"> { item: MeetingRecordingSummary; notes?: MeetingNotes; activeSegment: string | null; busy: boolean; onCreate: () => void; onPlay: PlayPassage; onRefresh: () => void; }
 const noteGroups = [
   ["summary", "meeting.notesSummary", "summary"],
   ["decisions", "meeting.notesDecisions", "decisions"],
   ["actionItems", "meeting.notesActionItems", "actionItems"],
 ] as const;
 
-function Notes({ item, notes, activeSegment, busy, t, onCreate, onPlay, onRefresh }: NotesProps) {
+function Notes({ item, notes, activeSegment, busy, t, onCreate, onPlay, onRefresh, ...providerProps }: NotesProps) {
   if (!notes) return <section className="meeting-notes" id={`notes-${item.id}`} aria-label={t("meeting.notes")}><p role="status">{t("meeting.notesLoading")}</p></section>;
   const error = notes.error ? t(notesErrorKey[notes.error]) : null;
   const failed = notes.state === "failed" || Boolean(notes.error);
   const setupRequired = notes.error === "transcriptUnavailable" || notes.error === "serviceUnavailable" || notes.error === "modelMissing" || notes.error === "remoteModel";
   const groups = noteGroups.map(([category, heading, property]) => ({ category, heading, entries: notes[property] }));
   return <section className="meeting-notes" id={`notes-${item.id}`} aria-label={t("meeting.notes")}>
-    {notes.state === "notStarted" && !notes.error ? <><p>{t("meeting.notesReady")}</p><button className="secondary" disabled={busy} onClick={onCreate}>{t("meeting.generateNotes")}</button></> : null}
+    {notes.state === "notStarted" && !notes.error ? <><p>{t("meeting.notesReady")}</p><ProviderControls {...providerProps} t={t} action="notes" /><button className="secondary" disabled={busy || providerProps.inferenceLoading} onClick={onCreate}>{t("meeting.generateNotes")}</button></> : null}
     {notes.state === "processing" ? <><p role="status">{t("meeting.notesWorking")}</p><button className="text-button meeting-notes-refresh" onClick={onRefresh}>{t("meeting.refreshNotes")}</button></> : null}
-    {failed ? <p className="meeting-error" role="alert">{error} {setupRequired ? <a href="https://github.com/NajiNasimi-AIYou/OpenKrisp/blob/main/docs/INSTALLATION.md#local-meeting-notes" target="_blank" rel="noreferrer">{t("meeting.notesSetup")}</a> : null} <button className="text-button" disabled={busy} onClick={onCreate}>{t("meeting.retry")}</button></p> : null}
+    {failed ? <><p className="meeting-error" role="alert">{error} {setupRequired ? <a href="https://github.com/NajiNasimi-AIYou/OpenKrisp/blob/main/docs/INSTALLATION.md#local-meeting-notes" target="_blank" rel="noreferrer">{t("meeting.notesSetup")}</a> : null}</p><ProviderControls {...providerProps} t={t} action="notes" /><button className="text-button" disabled={busy || providerProps.inferenceLoading} onClick={onCreate}>{t("meeting.retry")}</button></> : null}
     {notes.state === "ready" && groups.every(({ entries }) => entries.length === 0) ? <p>{t("meeting.notesEmpty")}</p> : null}
     {notes.state === "ready" ? <div className="meeting-notes-groups">{groups.map(({ category, heading, entries }) => entries.length > 0 ? <NoteGroup key={category} item={item} category={category} heading={heading} entries={entries} activeSegment={activeSegment} t={t} onPlay={onPlay} /> : null)}</div> : null}
   </section>;
 }
 
-interface AskProps {
+interface AskProps extends Omit<ProviderProps, "action"> {
   item: MeetingRecordingSummary; question: string; result: MeetingAskResult | null; error: MeetingAskError | null;
   asking: boolean; transcript: MeetingTranscript; busy: boolean; activeSegment: string | null; t: Translate;
   onQuestionChange: (question: string) => void; onSubmit: () => void; onCreateTranscript: () => void;
   onRefreshTranscript: () => void; onOpenTranscript: () => void; onPlay: PlayPassage;
 }
 
-function Ask({ item, question, result, error, asking, transcript, busy, activeSegment, t, onQuestionChange, onSubmit, onCreateTranscript, onRefreshTranscript, onOpenTranscript, onPlay }: AskProps) {
+function Ask({ item, question, result, error, asking, transcript, busy, activeSegment, t, onQuestionChange, onSubmit, onCreateTranscript, onRefreshTranscript, onOpenTranscript, onPlay, ...providerProps }: AskProps) {
   const characterCount = Array.from(question).length;
   const questionInvalid = !question.trim() || characterCount > 2000;
   const recovery = error === "transcriptUnavailable";
@@ -659,11 +727,11 @@ function Ask({ item, question, result, error, asking, transcript, busy, activeSe
       {transcript.state === "notStarted" ? <><p>{t("meeting.askTranscriptUnavailable")}</p><button className="secondary" disabled={busy} onClick={onCreateTranscript}>{t("meeting.createTranscript")}</button></> : null}
       {transcript.state === "processing" ? <><p>{t("meeting.transcriptWorking")}</p><button className="text-button" disabled={busy} onClick={onRefreshTranscript}>{t("meeting.refreshTranscript")}</button></> : null}
       {transcript.state === "failed" ? <><p>{t("meeting.askTranscriptUnavailable")}</p><button className="secondary" disabled={busy} onClick={onCreateTranscript}>{t("meeting.retry")}</button></> : null}
-    </div> : <form onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
+    </div> : <><ProviderControls {...providerProps} t={t} action="ask" /><form onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
       <label htmlFor={`ask-question-${item.id}`}>{t("meeting.askQuestion")}</label>
       <input id={`ask-question-${item.id}`} type="text" value={question} disabled={busy || asking} onChange={(event) => onQuestionChange(event.target.value)} />
       <div className="meeting-ask-actions"><span>{t("meeting.askLimit", { count: characterCount })}</span><button className="secondary" type="submit" disabled={busy || asking || questionInvalid}>{asking ? t("meeting.asking") : t("meeting.askSubmit")}</button></div>
-    </form>}
+    </form></>}
     {asking ? <p role="status">{t("meeting.asking")}</p> : null}
     {error ? <div className="meeting-error" role="alert"><p>{t(askErrorKey[error])}</p>{recovery ? <>
       {transcript.state === "notStarted" ? <button className="secondary" disabled={busy} onClick={onCreateTranscript}>{t("meeting.createTranscript")}</button> : null}
@@ -673,6 +741,26 @@ function Ask({ item, question, result, error, asking, transcript, busy, activeSe
     {result?.status === "insufficient" ? <p className="meeting-ask-insufficient" role="status">{t("meeting.askInsufficient")}</p> : null}
     {result?.status === "answered" ? <div className="meeting-answer">{isExtractiveAnswer(result.answer, result.citations, t) ? <CitationList item={item} citations={result.citations} activeSegment={activeSegment} t={t} onPlay={onPlay} asAnswer /> : <><p>{result.answer}</p><CitationList item={item} citations={result.citations} activeSegment={activeSegment} t={t} onPlay={onPlay} /></>}</div> : null}
   </section>;
+}
+
+function ProviderControls({ inferenceStatus, inferenceLoading, provider, transcriptConsent, providerError, t, onProviderChange, onTranscriptConsentChange, onOpenMeetingSettings, action }: ProviderProps) {
+  const isOpenAi = provider === "openAi";
+  const openAiAvailable = inferenceStatus?.openAiAvailable ?? false;
+  const configured = inferenceStatus?.openAiKeyConfigured ?? false;
+  const disclosure = action === "notes" ? t("meeting.openAiNotesDisclosure") : t("meeting.openAiAskDisclosure");
+  return <fieldset className="meeting-provider" disabled={inferenceLoading}>
+    <legend>{t("meeting.provider")}</legend>
+    {inferenceLoading ? <p role="status">{t("meeting.providerLoading")}</p> : <>
+      {openAiAvailable ? <label><input type="radio" name={`meeting-provider-${action}`} checked={isOpenAi} onChange={() => onProviderChange("openAi")} />{t("meeting.providerOpenAi")}</label> : null}
+      <label><input type="radio" name={`meeting-provider-${action}`} checked={provider === "ollama"} onChange={() => onProviderChange("ollama")} />{t("meeting.providerOllama")}</label>
+      {isOpenAi ? <div className="meeting-openai">
+        <p>{disclosure}</p>
+        <div className="meeting-openai-key"><span>{configured ? t("meeting.openAiKeySaved") : t("meeting.openAiKeyRequired")}</span>{onOpenMeetingSettings ? <button className="text-button" type="button" onClick={onOpenMeetingSettings}>{t("meeting.openAiSettings")}</button> : null}</div>
+        <label className="meeting-openai-consent"><input type="checkbox" checked={transcriptConsent} onChange={(event) => onTranscriptConsentChange(event.target.checked)} />{t("meeting.openAiConsent")}</label>
+      </div> : <p>{t("meeting.ollamaLocal")}</p>}
+      {providerError ? <p className="meeting-error" role="alert">{t(askErrorKey[providerError])}</p> : null}
+    </>}
+  </fieldset>;
 }
 
 function uniqueCitations(citations: Extract<MeetingAskResult, { status: "answered" }>["citations"]) {

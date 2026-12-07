@@ -5,14 +5,13 @@
 
 use std::{collections::HashSet, sync::atomic::AtomicBool};
 
-use reqwest::{Client, redirect::Policy};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    ChatResponse, MAX_TRANSCRIPT_BYTES, NotesError, PromptPart, REQUEST_TIMEOUT,
-    bounded_chunks_with_limit, cancellable, configured_model, interrupted, ollama_url, read_capped,
-    verify_local_model,
+    InferenceProvider, MAX_TRANSCRIPT_BYTES, NotesError, PromptPart, bounded_chunks_with_limit,
+    infer_content, interrupted,
 };
 use crate::meeting::{
     ask::{MeetingAnswer, MeetingCitation},
@@ -47,24 +46,33 @@ struct IdSelection {
 pub(super) fn answer_question(
     segments: &[Segment],
     question: &str,
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
 ) -> Result<MeetingAnswer, NotesError> {
-    answer_question_with_limit(segments, question, cancelled, super::MAX_CHUNK_BYTES)
+    answer_question_with_limit(
+        segments,
+        question,
+        provider,
+        cancelled,
+        super::MAX_CHUNK_BYTES,
+    )
 }
 
 #[cfg(test)]
 fn answer_question_with_chunk_limit(
     segments: &[Segment],
     question: &str,
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
     chunk_bytes: usize,
 ) -> Result<MeetingAnswer, NotesError> {
-    answer_question_with_limit(segments, question, cancelled, chunk_bytes)
+    answer_question_with_limit(segments, question, provider, cancelled, chunk_bytes)
 }
 
 fn answer_question_with_limit(
     segments: &[Segment],
     question: &str,
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
     chunk_bytes: usize,
 ) -> Result<MeetingAnswer, NotesError> {
@@ -94,8 +102,7 @@ fn answer_question_with_limit(
         return Err(NotesError::TranscriptTooLarge);
     }
     let chunks = bounded_chunks_with_limit(segments, chunk_bytes);
-    let model = configured_model()?;
-    answer_inner(segments, question, &model, cancelled, chunks)
+    answer_inner(segments, question, provider, cancelled, chunks)
 }
 
 fn bounded_chunk_count(segments: &[Segment], max_chunk_bytes: usize) -> usize {
@@ -134,7 +141,7 @@ fn valid_question(question: &str) -> Option<&str> {
 fn answer_inner(
     segments: &[Segment],
     question: &str,
-    model: &str,
+    provider: &InferenceProvider,
     cancelled: &AtomicBool,
     chunks: Vec<Vec<PromptPart>>,
 ) -> Result<MeetingAnswer, NotesError> {
@@ -144,13 +151,8 @@ fn answer_inner(
         .map_err(|_| NotesError::ProcessingFailed)?;
     runtime.block_on(async {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| NotesError::ServiceUnavailable)?;
-        verify_local_model(&client, model, cancelled).await?;
+        let client = super::inference_client(provider)?;
+        let model = super::inference_model(&client, provider, cancelled).await?;
         // This cap is enforced before every extend, not merely before the final prompt, so a
         // transcript cannot grow map/reduce allocations behind the request-size limits.
         let mut evidence = Vec::with_capacity(MAX_SELECTED_PARTS);
@@ -159,7 +161,8 @@ fn answer_inner(
         for chunk in chunks {
             interrupted(cancelled)?;
             let parts = native_parts(&chunk, segments, &mut next_id, &mut part_numbers);
-            let selected = select_from_chunk(&client, model, question, &parts, cancelled).await?;
+            let selected =
+                select_from_chunk(&client, &model, provider, question, &parts, cancelled).await?;
             if evidence.len().saturating_add(selected.len()) > MAX_SELECTED_PARTS {
                 return Err(NotesError::TranscriptTooLarge);
             }
@@ -169,7 +172,10 @@ fn answer_inner(
         if evidence.is_empty() {
             return Ok(insufficient());
         }
-        final_answer(&client, model, question, segments, evidence, cancelled).await
+        final_answer(
+            &client, &model, provider, question, segments, evidence, cancelled,
+        )
+        .await
     })
 }
 
@@ -201,13 +207,14 @@ fn native_parts(
 async fn select_from_chunk(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     question: &str,
     parts: &[EvidencePart],
     cancelled: &AtomicBool,
 ) -> Result<Vec<EvidencePart>, NotesError> {
     let prompt = evidence_prompt(question, parts)?;
     Ok(ids_to_parts(
-        select_ids(client, model, MAP_SYSTEM, &prompt, cancelled)
+        select_ids(client, model, provider, MAP_SYSTEM, &prompt, cancelled)
             .await?
             .ids,
         parts,
@@ -217,24 +224,26 @@ async fn select_from_chunk(
 async fn select_ids(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     system: &str,
     prompt: &str,
     cancelled: &AtomicBool,
 ) -> Result<IdSelection, NotesError> {
-    let request = json!({"model":model,"stream":false,"format":"json","options":{"temperature":0,"num_ctx":16384,"num_predict":128},"messages":[{"role":"system","content":system},{"role":"user","content":prompt}]});
-    let response = cancellable(
-        client.post(ollama_url("/api/chat")).json(&request).send(),
+    let schema = json!({"type":"object","additionalProperties":false,"properties":{"ids":{"type":"array","items":{"type":"integer","minimum":0}}},"required":["ids"]});
+    let content = infer_content(
+        client,
+        model,
+        provider,
+        super::InferencePrompt {
+            system,
+            user: prompt.to_owned(),
+            schema,
+            max_output_tokens: 128,
+        },
         cancelled,
     )
-    .await?
-    .map_err(|_| NotesError::ServiceUnavailable)?;
-    if !response.status().is_success() {
-        return Err(NotesError::ProcessingFailed);
-    }
-    let body = read_capped(response, cancelled).await?;
-    let chat: ChatResponse =
-        serde_json::from_slice(&body).map_err(|_| NotesError::ProcessingFailed)?;
-    serde_json::from_str(&chat.message.content).map_err(|_| NotesError::ProcessingFailed)
+    .await?;
+    serde_json::from_str(&content).map_err(|_| NotesError::ProcessingFailed)
 }
 
 fn ids_to_parts(ids: Vec<usize>, parts: &[EvidencePart]) -> Vec<EvidencePart> {
@@ -257,6 +266,7 @@ fn deduplicate_parts(parts: &mut Vec<EvidencePart>) {
 async fn final_answer(
     client: &Client,
     model: &str,
+    provider: &InferenceProvider,
     question: &str,
     segments: &[Segment],
     parts: Vec<EvidencePart>,
@@ -267,7 +277,7 @@ async fn final_answer(
     // discard one half of a cross-chunk answer before the sufficiency assessment.
     let prompt = evidence_prompt(question, &parts)?;
     let selected = ids_to_parts(
-        select_ids(client, model, FINAL_SYSTEM, &prompt, cancelled)
+        select_ids(client, model, provider, FINAL_SYSTEM, &prompt, cancelled)
             .await?
             .ids,
         &parts,
@@ -357,7 +367,12 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let segments = vec![segment(Source::You, &"x".repeat(MAX_TRANSCRIPT_BYTES + 1))];
         assert!(matches!(
-            answer_question(&segments, "What happened?", &cancelled),
+            answer_question(
+                &segments,
+                "What happened?",
+                &InferenceProvider::Ollama,
+                &cancelled
+            ),
             Err(NotesError::TranscriptTooLarge)
         ));
     }
@@ -368,7 +383,12 @@ mod tests {
             .map(|_| segment(Source::You, ""))
             .collect::<Vec<_>>();
         assert!(matches!(
-            answer_question(&segments, "What happened?", &cancelled),
+            answer_question(
+                &segments,
+                "What happened?",
+                &InferenceProvider::Ollama,
+                &cancelled
+            ),
             Err(NotesError::TranscriptTooLarge)
         ));
     }
@@ -415,6 +435,7 @@ mod tests {
         let answer = answer_question_with_chunk_limit(
             &segments,
             "What did I commit to do, and who will review it?",
+            &InferenceProvider::Ollama,
             &cancelled,
             512,
         )
@@ -442,6 +463,7 @@ mod tests {
         let missing = answer_question_with_chunk_limit(
             &segments,
             "Who is the named owner of the signed agreement, and what exact due time was stated?",
+            &InferenceProvider::Ollama,
             &cancelled,
             512,
         )
@@ -452,6 +474,7 @@ mod tests {
         let unrelated = answer_question_with_chunk_limit(
             &segments,
             "What will the meeting decide about the payroll migration?",
+            &InferenceProvider::Ollama,
             &cancelled,
             512,
         )

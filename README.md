@@ -109,27 +109,21 @@ its row in the saved-recordings list, select
 label (**You**, **Remote**, or both). Once ready, select a timestamped segment
 to play only that passage. Transcript creation is opt-in for each recording.
 
-## Local meeting notes (optional)
+## Meeting notes (optional)
 
 After a saved recording has a ready transcript, open **Notes** on its row and
 select **Generate notes**. OpenKrisp creates a concise **Summary**, **Decisions**,
 and **Action items** from that local transcript. Select any item in those sections
 to play the matching passage of the recording.
 
-Notes are an opt-in, on-demand action. They require a local
-[Ollama](https://ollama.com/) installation and the `qwen2.5:3b` model; see the
-[local meeting-notes setup](docs/INSTALLATION.md#local-meeting-notes). OpenKrisp
-connects only to its fixed loopback Ollama address, `127.0.0.1:11434`, with
-proxies and redirects disabled; it rejects cloud-model selections and remote
-model markers. Transcript text is therefore sent only to the Ollama process
-listening at that address, and never to an endpoint configured by the app.
+On macOS, **OpenAI** is the primary provider for Notes and Ask. Save your
+project API key from **Settings** to macOS Keychain, then confirm each request
+that sends transcript text to OpenAI. The recording and clickable audio
+citations stay on your device. See [OpenAI setup](docs/INSTALLATION.md#openai-for-notes-and-ask).
 
-That loopback port is unauthenticated, however, and OpenKrisp cannot attest to
-which process owns it or to that process's own network behavior. Treat the
-local Ollama instance as trusted and configure it for local-only operation (for
-example, start official Ollama with `OLLAMA_NO_CLOUD=1`); see the installation
-guide. OpenKrisp does not itself upload recordings or transcripts, choose a
-remote/cloud model, or send action items to a task service.
+Choose **Ollama** to run Notes and Ask through your local model on macOS or
+Linux. The default local model is `qwen2.5:3b`. See the
+[local Ollama setup](docs/INSTALLATION.md#local-meeting-notes).
 
 ## Ask a saved meeting (optional)
 
@@ -139,8 +133,9 @@ only from that saved transcript and includes timestamped source citations. If
 the transcript does not contain enough evidence, it says so instead of guessing.
 Questions and answers are not saved to the recording.
 
-This uses the same local Ollama setup as meeting notes; see
-[local meeting-notes setup](docs/INSTALLATION.md#local-meeting-notes).
+Ask uses the same provider options as Notes. An OpenAI request sends the
+question and saved transcript text. The cited speaker and audio position come
+from the local transcript.
 
 ## Meeting Insights
 

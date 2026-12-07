@@ -18,6 +18,7 @@ import { useRouteDraft } from "./useRouteDraft";
 import { isPipeWireDefaultAlias, routeCanStop, routeIsActive, routeSelectionError, routeToStop } from "./routing";
 import { initialDesktopState, normalizeApiError, reduceDesktopState } from "./state";
 import { MeetingRecording } from "./MeetingRecording";
+import { MeetingAiSettings } from "./MeetingAiSettings";
 import voiceLockGuide from "../../../docs/VOICE_LOCK.md?raw";
 
 export function App() {
@@ -32,10 +33,14 @@ function DesktopApp() {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [pendingStart, setPendingStart] = useState<number | null>(null);
-  const [helpOpen, setHelpOpen] = useState(false);
+  const [page, setPage] = useState<"home" | "help" | "settings">("home");
+  const [inferenceSettingsVersion, setInferenceSettingsVersion] = useState(0);
   const helpHeading = useRef<HTMLHeadingElement>(null);
+  const settingsHeading = useRef<HTMLHeadingElement>(null);
   const helpButton = useRef<HTMLButtonElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
   const navigationRequested = useRef(false);
+  const homeFocusTarget = useRef<"help" | "settings">("help");
 
   useEffect(() => connectEngine({
     getSnapshot: api.getEngineSnapshot,
@@ -47,9 +52,12 @@ function DesktopApp() {
 
   useEffect(() => {
     if (!navigationRequested.current) return;
-    (helpOpen ? helpHeading.current : helpButton.current)?.focus();
+    (page === "help" ? helpHeading.current : page === "settings" ? settingsHeading.current
+      : homeFocusTarget.current === "settings" ? settingsButton.current : helpButton.current)?.focus();
     window.scrollTo?.(0, 0);
-  }, [helpOpen]);
+  }, [page]);
+  const helpOpen = page === "help";
+  const settingsOpen = page === "settings";
 
   const snapshot = state.snapshot;
   const settings = useSettings(snapshot);
@@ -91,9 +99,10 @@ function DesktopApp() {
   const isolationPending = selection.targetSpeakerIsolation && (pendingStart !== null ||
     (route?.config.targetSpeakerIsolation === true && (route.state === "starting" || route.state === "reconfiguring")));
 
-  function navigate(open: boolean) {
+  function navigate(next: "home" | "help" | "settings") {
+    if (next === "home" && page !== "home") homeFocusTarget.current = page;
     navigationRequested.current = true;
-    setHelpOpen(open);
+    setPage(next);
   }
 
   async function runCommand(action: () => Promise<unknown>) {
@@ -117,12 +126,12 @@ function DesktopApp() {
     void runCommand(async () => { await api.stopRoute(routeId); setPendingStart(null); });
   }
 
-  return <main className={`app-shell ${helpOpen ? "is-help" : ""}`} onKeyDown={(event) => { if (event.key === "Escape" && helpOpen) navigate(false); }}>
+  return <main className={`app-shell ${helpOpen ? "is-help" : ""} ${settingsOpen ? "is-settings" : ""}`} onKeyDown={(event) => { if (event.key === "Escape" && page !== "home") navigate("home"); }}>
     <header className="app-header">
       <div className="wordmark"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>OpenKrisp</div>
       <div className="header-actions"><LanguageSelector />
-        {helpOpen ? <button className="quiet-button" aria-label={t("common.back")} title={t("common.back")} onClick={() => navigate(false)}><AudioIcon kind="back" /><span className="header-action-label">{t("common.back")}</span></button>
-          : <button ref={helpButton} className="quiet-button" aria-label={t("common.help")} title={t("common.help")} onClick={() => navigate(true)}><AudioIcon kind="help" /><span className="header-action-label">{t("common.help")}</span></button>}</div>
+        {page !== "home" ? <button className="quiet-button" aria-label={t("common.back")} title={t("common.back")} onClick={() => navigate("home")}><AudioIcon kind="back" /><span className="header-action-label">{t("common.back")}</span></button>
+          : <><button ref={settingsButton} className="quiet-button" aria-label={t("settings.title")} title={t("settings.title")} onClick={() => navigate("settings")}><span aria-hidden="true">⚙</span><span className="header-action-label">{t("settings.title")}</span></button><button ref={helpButton} className="quiet-button" aria-label={t("common.help")} title={t("common.help")} onClick={() => navigate("help")}><AudioIcon kind="help" /><span className="header-action-label">{t("common.help")}</span></button></>}</div>
     </header>
 
     <UpdateNotice updates={updates} helpOpen={helpOpen} audioBusy={busy || !state.connected || !settings.ready || settings.saving ||
@@ -136,9 +145,9 @@ function DesktopApp() {
         <button disabled={settings.loading || snapshot?.shuttingDown} onClick={() => void settings.retry()}>{t("settings.retry")}</button></> : null}
     </aside> : null}
 
-    <h1 className="sr-only" hidden={helpOpen}>{t("app.title")}</h1>
+    <h1 className="sr-only" hidden={page !== "home"}>{t("app.title")}</h1>
     <div className="help-heading" hidden={!helpOpen}><h1 ref={helpHeading} tabIndex={-1}>{t("common.help")}</h1></div>
-    <div className={helpOpen ? "help-audio-status" : "audio-workspace"}>
+    <div className={helpOpen ? "help-audio-status" : "audio-workspace"} hidden={settingsOpen}>
       <section className="audio-panel microphone-panel" aria-labelledby="microphone-title" hidden={helpOpen}>
         <div className="audio-panel-heading">
           <h2 id="microphone-title">{t("microphone.title")}</h2>
@@ -180,7 +189,7 @@ function DesktopApp() {
           available={state.connected && settings.ready && !updates.installing && snapshot?.shuttingDown !== true && testInputAvailable && physicalOutputs.some((device) => device.id === testOutputId)} visible={!helpOpen} />
         {running && route?.metrics.degraded ? <p className="notice" role="status">{t("common.degraded")}</p> : null}
         {!settings.ready && !settingsProblem ? <p role="status" className="hint">{settings.loading ? t("settings.loading") : t("common.waitingDevices")}</p> : null}
-        {!active && settings.ready && selectionError ? <div className="notice"><p>{selectionError}</p><button className="text-button" onClick={() => navigate(true)}>{t("common.setupHelp")}</button></div> : null}
+        {!active && settings.ready && selectionError ? <div className="notice"><p>{selectionError}</p><button className="text-button" onClick={() => navigate("help")}>{t("common.setupHelp")}</button></div> : null}
         {selection.destinationKind === "physical_output" ? <p className="notice">{t("microphone.testMode")}</p> : null}
         <button className={`primary transport ${hasStarted ? "transport-stop" : ""}`}
           disabled={controlsLocked || (hasStarted ? !routeCanStop(route, pendingStart !== null) : !settings.ready || selectionError !== null)}
@@ -207,14 +216,19 @@ function DesktopApp() {
         <button disabled={controlsLocked || !routeCanStop(route, pendingStart !== null)} onClick={stop}>{actionLabel}</button></section> : null}
 
       {snapshot ? <IncomingAudio snapshot={snapshot} connected={state.connected && !updates.installing} draft={incomingDraft} onDraft={setIncomingDraft} settingsReady={settings.ready}
-        helpOpen={helpOpen} onOpenHelp={() => navigate(true)} /> : <section className="audio-panel" hidden={helpOpen} aria-labelledby="incoming-loading-title">
+        helpOpen={helpOpen} onOpenHelp={() => navigate("help")} /> : <section className="audio-panel" hidden={helpOpen} aria-labelledby="incoming-loading-title">
           <div className="audio-panel-heading"><h2 id="incoming-loading-title">{t("speakers.title")}</h2></div>
           <p className="audio-panel-description">{t("speakers.description")}</p>
           <p role="status">{t("common.waitingDevices")}</p>
         </section>}
     </div>
 
-    <MeetingRecording helpOpen={helpOpen} />
+    <MeetingRecording helpOpen={helpOpen || settingsOpen} onOpenMeetingSettings={() => navigate("settings")} inferenceSettingsVersion={inferenceSettingsVersion} />
+
+    {settingsOpen ? <div className="settings-page">
+      <h1 ref={settingsHeading} tabIndex={-1}>{t("settings.title")}</h1>
+      <MeetingAiSettings onChange={() => setInferenceSettingsVersion((version) => version + 1)} />
+    </div> : null}
 
     <div hidden={!helpOpen}>
       {snapshot ? <EndpointSetup routing={snapshot.routing} /> : <p className="connection-guide" role="status">{t("common.waitingDevices")}</p>}
@@ -227,6 +241,6 @@ function DesktopApp() {
         {snapshot ? <SupportDetails snapshot={snapshot} connected={state.connected} /> : null}
       </section>
     </div>
-    <footer className="app-footer" hidden={helpOpen}><AudioIcon kind="shield" /><span>{t("app.privacy")}</span></footer>
+    <footer className="app-footer" hidden={helpOpen || settingsOpen}><AudioIcon kind="shield" /><span>{t("app.privacy")}</span></footer>
   </main>;
 }

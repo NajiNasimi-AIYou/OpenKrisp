@@ -16,7 +16,7 @@ use std::{
 use serde::Serialize;
 
 use super::{
-    notes_extraction::{self, NoteGroups, NoteItem, NotesError},
+    notes_extraction::{self, InferenceProvider, NoteGroups, NoteItem, NotesError},
     storage::{Store, StoredNotes},
 };
 
@@ -70,7 +70,9 @@ impl MeetingNotes {
         }
     }
 
-    fn failed(error: NotesError) -> Self {
+    /// Creates an in-memory terminal response for a preflight failure. Callers use this before
+    /// any notes claim or write, so consent/key/provider gates cannot alter cached note data.
+    pub(crate) fn failed(error: NotesError) -> Self {
         Self {
             state: NotesState::Failed,
             summary: Vec::new(),
@@ -112,7 +114,12 @@ pub(crate) struct NotesJobs {
 }
 
 impl NotesJobs {
-    pub(crate) fn start(&self, store: Store, id: &str) -> Result<MeetingNotes, io::Error> {
+    pub(crate) fn start(
+        &self,
+        store: Store,
+        id: &str,
+        provider: InferenceProvider,
+    ) -> Result<MeetingNotes, io::Error> {
         // Existing successful notes are immutable/idempotent from the UI's perspective.
         if let Some(notes) = store.notes(id)?
             && notes.error.is_none()
@@ -158,7 +165,7 @@ impl NotesJobs {
             .name("meeting-notes".to_owned())
             .spawn(move || {
                 let _claim = claim;
-                let result = run_job(&worker_store, &worker_id, &cancel);
+                let result = run_job(&worker_store, &worker_id, &provider, &cancel);
                 if let Err(error) = result {
                     let failure = if cancel.load(Ordering::Acquire) {
                         NotesError::Interrupted
@@ -241,7 +248,12 @@ fn reap_finished(jobs: &mut Jobs) {
     jobs.handles = running;
 }
 
-fn run_job(store: &Store, id: &str, cancelled: &AtomicBool) -> Result<(), NotesError> {
+fn run_job(
+    store: &Store,
+    id: &str,
+    provider: &InferenceProvider,
+    cancelled: &AtomicBool,
+) -> Result<(), NotesError> {
     let segments = store
         .notes_input(id)
         .map_err(|_| NotesError::TranscriptUnavailable)?;
@@ -249,7 +261,7 @@ fn run_job(store: &Store, id: &str, cancelled: &AtomicBool) -> Result<(), NotesE
         summary,
         decisions,
         action_items,
-    } = notes_extraction::extract(&segments, cancelled)?;
+    } = notes_extraction::extract(&segments, provider, cancelled)?;
     if cancelled.load(Ordering::Acquire) {
         return Err(NotesError::Interrupted);
     }
@@ -302,7 +314,9 @@ mod tests {
         let store = Store::new(temporary.path().join("meetings"));
         let id = finalized(&store);
         let jobs = NotesJobs::default();
-        let unavailable = jobs.start(store.clone(), &id).expect("notes response");
+        let unavailable = jobs
+            .start(store.clone(), &id, InferenceProvider::Ollama)
+            .expect("notes response");
         assert_eq!(unavailable.state, NotesState::Failed);
         assert_eq!(unavailable.error, Some(NotesError::TranscriptUnavailable));
         assert!(!jobs.is_active(&id));
@@ -316,7 +330,9 @@ mod tests {
                 },
             )
             .expect("save empty transcript");
-        let empty = jobs.start(store, &id).expect("empty response");
+        let empty = jobs
+            .start(store, &id, InferenceProvider::Ollama)
+            .expect("empty response");
         assert_eq!(empty.state, NotesState::Failed);
         assert_eq!(empty.error, Some(NotesError::TranscriptUnavailable));
     }
@@ -340,7 +356,9 @@ mod tests {
             .expect("save ready notes");
         let reopened = Store::new(root);
         let jobs = NotesJobs::default();
-        let first = jobs.start(reopened.clone(), &id).expect("idempotent start");
+        let first = jobs
+            .start(reopened.clone(), &id, InferenceProvider::Ollama)
+            .expect("idempotent start");
         assert_eq!(first.state, NotesState::Ready);
         assert_eq!(first.summary[0].text, "Launch agreed");
         assert!(!jobs.is_active(&id));
@@ -370,7 +388,7 @@ mod tests {
             )
             .expect("save failed transcript");
         let response = NotesJobs::default()
-            .start(store, &id)
+            .start(store, &id, InferenceProvider::Ollama)
             .expect("notes response");
         assert_eq!(response.state, NotesState::Failed);
         assert_eq!(response.error, Some(NotesError::TranscriptUnavailable));
@@ -411,7 +429,7 @@ mod tests {
                 )
                 .expect("save malformed transcript");
             let response = NotesJobs::default()
-                .start(store.clone(), &id)
+                .start(store.clone(), &id, InferenceProvider::Ollama)
                 .expect("response");
             assert_eq!(response.error, Some(NotesError::TranscriptUnavailable));
         }

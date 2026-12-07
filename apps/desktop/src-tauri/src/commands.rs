@@ -1,15 +1,56 @@
 use audio_engine::{EngineCommand, MicTestAction, MicTestStatus};
 use audio_protocol::{DenoiseSettings, DeviceInventory, EngineSnapshot, RouteId};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
     api_error::ApiError,
     dto::{RouteAcceptedDto, SetRouteBypassRequest, StartRouteRequest, UpdateRouteSettingsRequest},
-    meeting::{MeetingStatus, StartRequest},
+    meeting::{self, InferenceProvider, MeetingStatus, StartRequest},
     settings_writer::{SaveSettingsRequest, SettingsSnapshot},
     state::AppState,
 };
+
+/// Deliberately contains no key material. Cloud credentials only cross from Keychain into the
+/// private native worker after an explicit renderer selection and consent assertion.
+#[derive(Deserialize)]
+#[serde(tag = "provider", rename_all = "camelCase")]
+pub(crate) enum InferenceSelection {
+    Ollama,
+    OpenAi { transcript_consent: bool },
+}
+
+fn provider_for(
+    selection: Option<InferenceSelection>,
+) -> Result<InferenceProvider, crate::meeting::AskError> {
+    match selection.unwrap_or(InferenceSelection::Ollama) {
+        InferenceSelection::Ollama => Ok(InferenceProvider::Ollama),
+        InferenceSelection::OpenAi {
+            transcript_consent: false,
+        } => Err(crate::meeting::AskError::from(
+            crate::meeting::NotesError::OpenAiConsentRequired,
+        )),
+        InferenceSelection::OpenAi {
+            transcript_consent: true,
+        } => meeting::openai_key()
+            .map(|api_key| InferenceProvider::OpenAi { api_key })
+            .map_err(crate::meeting::AskError::from),
+    }
+}
+
+fn provider_for_notes(
+    selection: Option<InferenceSelection>,
+) -> Result<InferenceProvider, crate::meeting::NotesError> {
+    match selection.unwrap_or(InferenceSelection::Ollama) {
+        InferenceSelection::Ollama => Ok(InferenceProvider::Ollama),
+        InferenceSelection::OpenAi {
+            transcript_consent: false,
+        } => Err(crate::meeting::NotesError::OpenAiConsentRequired),
+        InferenceSelection::OpenAi {
+            transcript_consent: true,
+        } => meeting::openai_key().map(|api_key| InferenceProvider::OpenAi { api_key }),
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,24 +167,61 @@ pub async fn get_meeting_notes(
 pub async fn ask_meeting(
     id: String,
     question: String,
+    selection: Option<InferenceSelection>,
     state: State<'_, AppState>,
 ) -> Result<crate::meeting::MeetingAnswer, crate::meeting::AskError> {
     let meeting = state.meeting.clone();
-    tauri::async_runtime::spawn_blocking(move || meeting.ask(&id, &question))
-        .await
-        .map_err(|_| crate::meeting::AskError::processing_failed())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let provider = provider_for(selection)?;
+        meeting.ask(&id, &question, provider)
+    })
+    .await
+    .map_err(|_| crate::meeting::AskError::processing_failed())?
 }
 
 #[tauri::command]
 pub async fn start_meeting_notes(
     id: String,
+    selection: Option<InferenceSelection>,
     state: State<'_, AppState>,
 ) -> Result<crate::meeting::MeetingNotes, ApiError> {
     let meeting = state.meeting.clone();
-    tauri::async_runtime::spawn_blocking(move || meeting.start_notes(&id))
+    tauri::async_runtime::spawn_blocking(move || {
+        let provider = match provider_for_notes(selection) {
+            Ok(provider) => provider,
+            Err(error) => return Ok(crate::meeting::MeetingNotes::failed(error)),
+        };
+        meeting.start_notes(&id, provider)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("Notes task failed: {error}")))?
+    .map_err(|error| ApiError::invalid_configuration(format!("Could not start notes: {error}")))
+}
+
+#[tauri::command]
+pub async fn get_meeting_inference_status() -> Result<crate::meeting::InferenceStatus, ApiError> {
+    tauri::async_runtime::spawn_blocking(meeting::inference_status)
         .await
-        .map_err(|error| ApiError::internal(format!("Notes task failed: {error}")))?
-        .map_err(|error| ApiError::invalid_configuration(format!("Could not start notes: {error}")))
+        .map_err(|_| ApiError::internal("Inference settings task failed."))?
+        .map_err(ApiError::invalid_configuration)
+}
+
+#[tauri::command]
+pub async fn set_meeting_openai_key(
+    api_key: String,
+) -> Result<crate::meeting::InferenceStatus, ApiError> {
+    tauri::async_runtime::spawn_blocking(move || meeting::set_openai_key(api_key))
+        .await
+        .map_err(|_| ApiError::internal("Inference settings task failed."))?
+        .map_err(ApiError::invalid_configuration)
+}
+
+#[tauri::command]
+pub async fn delete_meeting_openai_key() -> Result<crate::meeting::InferenceStatus, ApiError> {
+    tauri::async_runtime::spawn_blocking(meeting::delete_openai_key)
+        .await
+        .map_err(|_| ApiError::internal("Inference settings task failed."))?
+        .map_err(ApiError::invalid_configuration)
 }
 
 #[tauri::command]
@@ -289,5 +367,36 @@ mod tests {
     fn transcription_busy_uses_the_stable_renderer_code() {
         let value = serde_json::to_value(TranscriptCommandError::busy()).expect("serialize error");
         assert_eq!(value["code"], "transcriptionBusy");
+    }
+
+    #[test]
+    fn cloud_selection_rejects_missing_consent_before_keychain_access() {
+        assert!(matches!(
+            provider_for_notes(Some(InferenceSelection::OpenAi {
+                transcript_consent: false,
+            })),
+            Err(crate::meeting::NotesError::OpenAiConsentRequired)
+        ));
+    }
+
+    #[test]
+    fn notes_provider_gate_is_a_serialized_terminal_notes_response() {
+        let value = serde_json::to_value(crate::meeting::MeetingNotes::failed(
+            crate::meeting::NotesError::OpenAiConsentRequired,
+        ))
+        .expect("notes gate response serializes");
+        assert_eq!(value["state"], "failed");
+        assert_eq!(value["error"], "openAiConsentRequired");
+        assert_eq!(value["summary"], serde_json::json!([]));
+        assert_eq!(value["decisions"], serde_json::json!([]));
+        assert_eq!(value["actionItems"], serde_json::json!([]));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_reports_cloud_inference_as_unavailable_without_a_key() {
+        let status = crate::meeting::inference_status().expect("Linux status");
+        assert!(!status.open_ai_available);
+        assert!(!status.open_ai_key_configured);
     }
 }

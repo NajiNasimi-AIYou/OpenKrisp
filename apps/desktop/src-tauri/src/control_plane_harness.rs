@@ -640,7 +640,7 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         .map(|permission| permission.as_str().expect("permission is a string"))
         .collect::<Vec<_>>();
 
-    assert_eq!(permissions.len(), 29);
+    assert_eq!(permissions.len(), 32);
     assert!(permissions.contains(&"core:event:allow-listen"));
     assert!(permissions.contains(&"core:event:allow-unlisten"));
     assert!(!permissions.iter().any(|permission| {
@@ -649,6 +649,8 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
             || permission.contains("shell")
             || permission.contains("fs:")
             || permission.starts_with("updater:")
+            || permission.contains("get-meeting-openai-key")
+            || permission.contains("read-meeting-openai-key")
     }));
     for command in [
         "list-audio-devices",
@@ -669,6 +671,9 @@ fn production_capability_exposes_only_named_commands_and_event_observation() {
         "get-meeting-notes",
         "ask-meeting",
         "start-meeting-notes",
+        "get-meeting-inference-status",
+        "set-meeting-openai-key",
+        "delete-meeting-openai-key",
         "delete-meeting-recording",
         "meeting-playback-source",
         "get-engine-snapshot",

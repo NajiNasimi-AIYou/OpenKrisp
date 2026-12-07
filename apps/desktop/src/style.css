@@ -245,6 +245,17 @@ li strong { color: var(--text); }
 .meeting-note-item > span { overflow-wrap: anywhere; font-size: 12px; line-height: 1.4; }
 .meeting-note-item small { color: var(--muted); font-size: 11px; line-height: 1.35; }
 .meeting-notes-refresh { justify-self: start; }
+.meeting-provider { display: grid; gap: 7px; max-width: 75ch; padding: 0; margin: 0; border: 0; }
+.meeting-provider legend { padding: 0; color: var(--muted); font-size: 12px; }
+.meeting-provider > label, .meeting-openai-consent { display: flex; align-items: flex-start; gap: 7px; color: var(--text); font-size: 12px; line-height: 1.4; }
+.meeting-provider input[type="radio"], .meeting-provider input[type="checkbox"] { flex: 0 0 auto; width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.meeting-provider > p, .meeting-openai > p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.meeting-openai { display: grid; gap: 8px; padding: 9px; border: 1px solid var(--control-border); border-radius: 12px; background: var(--background); }
+.meeting-openai-key { display: flex; flex-wrap: wrap; align-items: end; gap: 7px; }
+.meeting-openai-key label { flex: 1 0 100%; color: var(--muted); font-size: 12px; }
+.meeting-openai-key input { flex: 1 1 12rem; min-width: 0; }
+.meeting-openai-key button { min-height: 32px; padding: 5px 9px; font-size: 12px; }
+.meeting-openai-key > span { color: var(--muted); font-size: 12px; }
 .meeting-ask { display: grid; flex: 0 0 100%; gap: 9px; width: 100%; padding: 12px 0 2px; border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent); }
 .meeting-ask > p, .meeting-ask form > label { margin: 0; color: var(--muted); font-size: 12px; }
 .meeting-ask form { display: grid; gap: 6px; max-width: 75ch; }
@@ -274,6 +285,20 @@ li strong { color: var(--text); }
 
 .help-heading { padding: 12px 0 20px; }
 .help-heading h1:focus { outline: none; }
+.settings-page { display: grid; gap: 20px; padding: 12px 0 20px; }
+.settings-page > h1:focus { outline: none; }
+.meeting-ai-settings { display: grid; gap: 12px; max-width: 640px; padding: 20px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
+.meeting-ai-settings-heading h2 { font-size: 20px; letter-spacing: -.4px; }
+.meeting-ai-settings-heading p { margin-top: 5px; font-size: 13px; }
+.meeting-ai-settings form { display: grid; gap: 12px; }
+.meeting-ai-settings > label { max-width: 480px; }
+.meeting-ai-settings input { width: 100%; min-height: 44px; padding: 10px 12px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--background); }
+.meeting-ai-settings-status, .meeting-ai-settings-local, .meeting-ai-settings-note, .meeting-ai-settings-consent, .meeting-ai-settings-error { font-size: 13px; }
+.meeting-ai-settings-status.is-configured { color: var(--success); }
+.meeting-ai-settings-note, .meeting-ai-settings-consent { font-size: 12px; }
+.meeting-ai-settings-consent { padding-top: 12px; border-top: 1px solid var(--line); }
+.meeting-ai-settings-error { display: grid; justify-items: start; gap: 6px; color: #ffd8ca; }
+.meeting-ai-settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .connection-guides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .connection-guide { padding: 20px; border-radius: 4px 12px 12px 4px; border-left: 2px solid var(--accent); background: var(--surface); }
 .help-section-heading { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
