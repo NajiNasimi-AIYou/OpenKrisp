@@ -88,6 +88,18 @@ describe("MeetingRecording", () => {
     expect(host.textContent).toContain("No local recordings yet.");
   });
 
+  it("does not attach playback when its recording is pending deletion", async () => {
+    let resolveSource!: (value: { kind: "file"; path: string }) => void;
+    let resolveDelete!: () => void;
+    apiMocks.meetingPlaybackSource.mockImplementationOnce(() => new Promise((resolve) => { resolveSource = resolve; }));
+    apiMocks.deleteMeetingRecording.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveDelete = resolve; }));
+    await render(); await click("Play"); await click("Delete"); await click("Delete");
+    await act(async () => { resolveSource({ kind: "file", path: "/safe/meetings/local-1/playback.wav" }); });
+    expect(host.querySelector("audio")?.hidden).toBe(true);
+    await act(async () => { resolveDelete(); });
+    expect(host.textContent).toContain("No local recordings yet.");
+  });
+
   it("uses the native loopback URL directly and keeps native audio seek controls", async () => {
     apiMocks.meetingPlaybackSource.mockResolvedValue({ kind: "loopback", url: "http://127.0.0.1:48152/recording.wav?token=validated" });
     await render(); await click("Play");
@@ -287,5 +299,46 @@ describe("MeetingRecording", () => {
     const player = host.querySelector("audio")!;
     await act(async () => { player.dispatchEvent(new Event("loadedmetadata")); player.dispatchEvent(new Event("seeked")); });
     expect(player.currentTime).toBeCloseTo(1.25);
+  });
+
+  it("shows localized, complementary talk-time shares and bounded Insight passages", async () => {
+    apiMocks.listMeetingRecordings.mockResolvedValue([{ ...item, remote: true }]);
+    apiMocks.getMeetingTranscript.mockResolvedValue({ state: "ready", error: null, segments: [
+      { source: "you", startMs: 250, endMs: 1_000, text: "Short local point" },
+      { source: "remote", startMs: 1_000, endMs: 3_000, text: "Remote response" },
+    ] });
+    await render(); await click("Insights");
+    expect(host.textContent).toContain("Estimated talk time");
+    expect(host.textContent).toContain("0.8 s · 27.3%");
+    expect(host.textContent).toContain("0:02 · 72.7%");
+    const passage = host.querySelector<HTMLButtonElement>(".meeting-insight-passage")!;
+    expect(passage.textContent).toContain("0:00.25–0:01");
+    await act(async () => passage.click());
+    const player = host.querySelector("audio")!;
+    await act(async () => { player.dispatchEvent(new Event("loadedmetadata")); player.dispatchEvent(new Event("seeked")); });
+    expect(player.currentTime).toBeCloseTo(0.25);
+    expect(passage.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("labels a missing track without giving it a playback passage", async () => {
+    apiMocks.getMeetingTranscript.mockResolvedValueOnce({ state: "ready", error: null, segments: [
+      { source: "you", startMs: 0, endMs: 1_000, text: "Only local speech" },
+    ] });
+    await render(); await click("Insights");
+    expect(host.textContent).toContain("RemoteNot captured");
+    expect(host.querySelectorAll(".meeting-insight-passage")).toHaveLength(1);
+  });
+
+  it("deduplicates slow Insights polling reads instead of starving a delayed transcript", async () => {
+    vi.useFakeTimers();
+    apiMocks.listMeetingRecordings.mockResolvedValue([{ ...item, transcriptState: "processing" }]);
+    let resolveTranscript!: (value: { state: "ready"; error: null; segments: [] }) => void;
+    apiMocks.getMeetingTranscript.mockImplementation(() => new Promise((resolve) => { resolveTranscript = resolve; }));
+    await render(); await click("Insights");
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(apiMocks.getMeetingTranscript).toHaveBeenCalledOnce();
+    await act(async () => { resolveTranscript({ state: "ready", error: null, segments: [] }); });
+    expect(host.textContent).toContain("talk time and shares are unavailable");
+    vi.useRealTimers();
   });
 });
