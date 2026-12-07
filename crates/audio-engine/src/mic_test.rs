@@ -18,6 +18,8 @@ use std::{
 use audio_protocol::DenoiseSettings;
 use serde::Serialize;
 
+use crate::voxlock::VoxLockStage;
+
 const MAX_RECORDING_MS: u32 = 8_000;
 const COMMAND_CAPACITY: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -43,6 +45,16 @@ pub enum MicTestVersion {
     Cleaned,
 }
 
+/// Stable renderer-facing classifications for opt-in voice-isolation failures.
+/// Detailed helper and model errors remain native and never cross the IPC boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MicTestErrorCode {
+    VoiceIsolationUnavailable,
+    VoiceIsolationFailed,
+    InsufficientVoiceAudio,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MicTestStatus {
@@ -50,7 +62,9 @@ pub struct MicTestStatus {
     pub version: MicTestVersion,
     pub position_ms: u32,
     pub duration_ms: u32,
+    pub target_speaker_isolation: bool,
     pub error: Option<String>,
+    pub error_code: Option<MicTestErrorCode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +117,7 @@ enum Command {
         input_id: String,
         output_id: String,
         denoise: DenoiseSettings,
+        target_speaker_isolation: bool,
         generation: u64,
         cancel: Arc<AtomicBool>,
     },
@@ -118,6 +133,8 @@ struct Recording {
     capture: io::Capture,
     output_id: String,
     denoise: DenoiseSettings,
+    target_speaker_isolation: bool,
+    voice_isolation: Option<VoxLockStage>,
 }
 
 struct ClipData {
@@ -156,17 +173,37 @@ impl MicTestController {
         output_id: String,
         denoise: DenoiseSettings,
     ) -> MicTestStatus {
-        if let Err(error) = denoise.validate() {
-            return set_controller_error(&self.session, error.to_string());
-        }
+        self.start_with_target_speaker_isolation(input_id, output_id, denoise, false)
+    }
+
+    /// The legacy three-argument wrapper remains the no-isolation smoke path.
+    pub fn start_with_target_speaker_isolation(
+        &self,
+        input_id: String,
+        output_id: String,
+        denoise: DenoiseSettings,
+        target_speaker_isolation: bool,
+    ) -> MicTestStatus {
+        // A replacement invalidates the previous generation before validation.
+        // Otherwise an invalid request could leave an old capture or retained
+        // clip alive while its status misleadingly described the new request.
         let (generation, cancel) = self.replace_session(MicTestStatus {
             phase: MicTestPhase::Preparing,
+            target_speaker_isolation,
             ..Default::default()
         });
+        if let Err(error) = denoise.validate() {
+            return set_controller_error_for_generation(
+                &self.session,
+                Some(generation),
+                error.to_string(),
+            );
+        }
         self.send(Command::Start {
             input_id,
             output_id,
             denoise,
+            target_speaker_isolation,
             generation,
             cancel,
         })
@@ -206,7 +243,7 @@ impl MicTestController {
     /// Publishes a validation failure using the same metadata shape as worker
     /// failures, so a subsequent status refresh cannot erase a command error.
     pub fn report_error(&self, error: impl Into<String>) -> MicTestStatus {
-        set_controller_error(&self.session, error.into())
+        set_controller_error_for_generation(&self.session, None, error.into())
     }
 
     /// Stops capture/playback and joins its worker. Safe to repeat during exit.
@@ -355,6 +392,7 @@ fn run_worker(receiver: Receiver<Command>, session: Arc<Mutex<Session>>, model_p
                 input_id,
                 output_id,
                 denoise,
+                target_speaker_isolation,
                 generation: command_generation,
                 cancel,
             }) => {
@@ -372,9 +410,33 @@ fn run_worker(receiver: Receiver<Command>, session: Arc<Mutex<Session>>, model_p
                     &active_cancel,
                     MicTestStatus {
                         phase: MicTestPhase::Preparing,
+                        target_speaker_isolation,
                         ..Default::default()
                     },
                 );
+                // Startup precedes CPAL capture: a failed opt-in can never leave
+                // a recorded unisolated clip behind.
+                let voice_isolation = if target_speaker_isolation {
+                    match VoxLockStage::start_cancellable(&active_cancel) {
+                        Ok(stage) => Some(stage),
+                        Err(_)
+                            if !session_is_active(&session, command_generation, &active_cancel) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => {
+                            publish_isolation_error(
+                                &session,
+                                command_generation,
+                                &active_cancel,
+                                MicTestErrorCode::VoiceIsolationUnavailable,
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 match io::Capture::start(&input_id) {
                     Ok(capture) => {
                         if !session_is_active(&session, command_generation, &active_cancel) {
@@ -386,6 +448,8 @@ fn run_worker(receiver: Receiver<Command>, session: Arc<Mutex<Session>>, model_p
                             capture,
                             output_id,
                             denoise,
+                            target_speaker_isolation,
+                            voice_isolation,
                         });
                         publish(
                             &session,
@@ -393,6 +457,7 @@ fn run_worker(receiver: Receiver<Command>, session: Arc<Mutex<Session>>, model_p
                             &active_cancel,
                             MicTestStatus {
                                 phase: MicTestPhase::Recording,
+                                target_speaker_isolation,
                                 ..Default::default()
                             },
                         );
@@ -533,6 +598,13 @@ fn finish_recording(
     let Some(recording) = recording.take() else {
         return;
     };
+    let Recording {
+        capture,
+        output_id,
+        denoise,
+        target_speaker_isolation,
+        mut voice_isolation,
+    } = recording;
     *playback = None;
     publish(
         session,
@@ -543,18 +615,27 @@ fn finish_recording(
             ..snapshot(session)
         },
     );
-    match recording.capture.finish() {
+    match capture.finish() {
         Ok((samples, rate)) => {
             if !session_is_active(session, generation, cancel) {
                 return;
             }
             if samples.is_empty() {
-                publish_error(
-                    session,
-                    generation,
-                    cancel,
-                    "No microphone audio was captured. Try again.".to_owned(),
-                );
+                if target_speaker_isolation {
+                    publish_isolation_error(
+                        session,
+                        generation,
+                        cancel,
+                        MicTestErrorCode::InsufficientVoiceAudio,
+                    );
+                } else {
+                    publish_error(
+                        session,
+                        generation,
+                        cancel,
+                        "No microphone audio was captured. Try again.".to_owned(),
+                    );
+                }
                 return;
             }
             let duration_ms = samples
@@ -563,8 +644,46 @@ fn finish_recording(
                 .checked_div(rate as usize)
                 .unwrap_or(0) as u32;
             let original: Arc<[f32]> = samples.into();
-            let cleaned = if recording.denoise.enabled {
-                match clip::clean_clip(&original, rate, model_path, recording.denoise, cancel) {
+            let cleaned = if target_speaker_isolation {
+                let Some(stage) = voice_isolation.as_mut() else {
+                    publish_isolation_error(
+                        session,
+                        generation,
+                        cancel,
+                        MicTestErrorCode::VoiceIsolationUnavailable,
+                    );
+                    return;
+                };
+                match clip::clean_isolated_clip(&original, rate, model_path, denoise, stage, cancel)
+                {
+                    Ok(cleaned) => Arc::<[f32]>::from(cleaned),
+                    Err(clip::IsolatedClipError::InsufficientAudio) => {
+                        if !session_is_active(session, generation, cancel) {
+                            return;
+                        }
+                        publish_isolation_error(
+                            session,
+                            generation,
+                            cancel,
+                            MicTestErrorCode::InsufficientVoiceAudio,
+                        );
+                        return;
+                    }
+                    Err(clip::IsolatedClipError::ProcessingFailed) => {
+                        if !session_is_active(session, generation, cancel) {
+                            return;
+                        }
+                        publish_isolation_error(
+                            session,
+                            generation,
+                            cancel,
+                            MicTestErrorCode::VoiceIsolationFailed,
+                        );
+                        return;
+                    }
+                }
+            } else if denoise.enabled {
+                match clip::clean_clip(&original, rate, model_path, denoise, cancel) {
                     Ok(cleaned) => Arc::<[f32]>::from(cleaned),
                     Err(error) => {
                         if !session_is_active(session, generation, cancel) {
@@ -581,7 +700,7 @@ fn finish_recording(
                 original,
                 cleaned,
                 rate,
-                output_id: recording.output_id,
+                output_id,
             });
             if !session_is_active(session, generation, cancel) {
                 *clip = None;
@@ -594,6 +713,7 @@ fn finish_recording(
                 MicTestStatus {
                     phase: MicTestPhase::Ready,
                     duration_ms,
+                    target_speaker_isolation,
                     ..Default::default()
                 },
             );
@@ -704,20 +824,32 @@ fn publish_error(
     let next = MicTestStatus {
         phase: MicTestPhase::Error,
         error: Some(error),
+        error_code: None,
         ..snapshot(session)
     };
     publish(session, generation, cancel, next)
 }
 
-fn set_controller_error(session: &Arc<Mutex<Session>>, error: String) -> MicTestStatus {
-    let mut current = session.lock().unwrap_or_else(|p| p.into_inner());
+fn publish_isolation_error(
+    session: &Arc<Mutex<Session>>,
+    generation: u64,
+    cancel: &Arc<AtomicBool>,
+    error_code: MicTestErrorCode,
+) -> bool {
+    let error = match error_code {
+        MicTestErrorCode::VoiceIsolationUnavailable => "Voice isolation is unavailable.",
+        MicTestErrorCode::VoiceIsolationFailed => "Voice isolation failed. Try again.",
+        MicTestErrorCode::InsufficientVoiceAudio => {
+            "Not enough voice audio was captured. Try again."
+        }
+    };
     let next = MicTestStatus {
         phase: MicTestPhase::Error,
-        error: Some(error),
-        ..current.status.clone()
+        error: Some(error.to_owned()),
+        error_code: Some(error_code),
+        ..snapshot(session)
     };
-    current.status = next.clone();
-    next
+    publish(session, generation, cancel, next)
 }
 
 fn set_controller_error_for_generation(
@@ -732,6 +864,7 @@ fn set_controller_error_for_generation(
     let next = MicTestStatus {
         phase: MicTestPhase::Error,
         error: Some(error),
+        error_code: None,
         ..current.status.clone()
     };
     current.status = next.clone();
@@ -793,6 +926,28 @@ mod tests {
         );
         thread::sleep(Duration::from_millis(75));
         assert_eq!(controller.status().phase, MicTestPhase::Idle);
+        controller.shutdown();
+    }
+
+    #[test]
+    fn invalid_replacement_invalidates_the_prior_generation_and_keeps_its_requested_mode() {
+        let controller = MicTestController::new(denoise_dfn::default_model_path());
+        let _ = controller.start("".to_owned(), "".to_owned(), DenoiseSettings::default());
+        let invalid = DenoiseSettings {
+            attenuation_limit_db: Some(-1.0),
+            ..DenoiseSettings::default()
+        };
+        let status = controller.start_with_target_speaker_isolation(
+            "".to_owned(),
+            "".to_owned(),
+            invalid,
+            true,
+        );
+        assert_eq!(status.phase, MicTestPhase::Error);
+        assert!(status.target_speaker_isolation);
+        assert_eq!(status.error_code, None);
+        thread::sleep(Duration::from_millis(75));
+        assert_eq!(controller.status(), status);
         controller.shutdown();
     }
 

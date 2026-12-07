@@ -23,6 +23,8 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
   const [status, setStatus] = useState<MicTestStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [pollWake, setPollWake] = useState(0);
+  const [targetSpeakerIsolation, setTargetSpeakerIsolation] = useState(false);
+  const [capturedIsolation, setCapturedIsolation] = useState<boolean | null>(null);
   const mounted = useRef(true);
   const requestVersion = useRef(0);
   const previousDevices = useRef(`${inputId}\u0000${outputId}`);
@@ -32,13 +34,39 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
   const record = useRef<HTMLButtonElement>(null);
   const stop = useRef<HTMLButtonElement>(null);
   const play = useRef<HTMLButtonElement>(null);
+  const previewMode = useRef<HTMLSelectElement>(null);
   const restoreFocus = useRef(false);
+  const discardInFlight = useRef<Promise<void> | null>(null);
 
-  const discard = () => Promise.resolve().then(() => api.controlMicTest("discard")).catch(() => undefined);
+  const discard = () => {
+    if (discardInFlight.current) return discardInFlight.current;
+    const pending = Promise.resolve().then(() => api.controlMicTest("discard")).then(() => undefined, () => undefined);
+    discardInFlight.current = pending;
+    void pending.finally(() => {
+      if (discardInFlight.current === pending) discardInFlight.current = null;
+    });
+    return pending;
+  };
+  const localizedError = (next: MicTestStatus | null, fallback: string) => {
+    switch (next?.errorCode) {
+      case "voiceIsolationUnavailable": return t("microphone.testIsolationUnavailable");
+      case "voiceIsolationFailed": return t("microphone.testIsolationFailed");
+      case "insufficientVoiceAudio": return t("microphone.testInsufficientVoice");
+      default: return next?.error || fallback;
+    }
+  };
+  const failIsolation = (current: number) => {
+    void discard();
+    if (mounted.current && current === requestVersion.current) {
+      setStatus({ phase: "error", version: "cleaned", positionMs: 0, durationMs: 0,
+        error: t("microphone.testIsolationFailed"), errorCode: "voiceIsolationFailed" });
+    }
+  };
   const reset = (shouldDiscard: boolean, returnFocus = false) => {
     requestVersion.current += 1;
     setBusy(false);
     setStatus(null);
+    setCapturedIsolation(null);
     setOpen(false);
     restoreFocus.current = returnFocus;
     if (shouldDiscard) void discard();
@@ -86,7 +114,8 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
       pollInFlight.current = true;
       void api.getMicTestStatus().then((next) => {
         if (mounted.current && current === requestVersion.current) {
-          setStatus(next.phase === "idle" ? { ...next, phase: "error", error: t("microphone.testFailed") } : next);
+          if (capturedIsolation === true && next.targetSpeakerIsolation !== true) failIsolation(current);
+          else setStatus(next.phase === "idle" ? { ...next, phase: "error", error: localizedError(next, t("microphone.testFailed")) } : { ...next, error: localizedError(next, t("microphone.testFailed")) });
         }
       }).catch((error: unknown) => {
         if (mounted.current && current === requestVersion.current) {
@@ -98,7 +127,7 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
       });
     }, 250);
     return () => window.clearTimeout(timeout);
-  }, [status?.phase, busy, pollWake, t]);
+  }, [status?.phase, busy, pollWake, t, capturedIsolation]);
 
   useEffect(() => {
     if (!open) {
@@ -108,7 +137,7 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
       }
       return;
     }
-    if (!status) record.current?.focus();
+    if (!status) previewMode.current?.focus();
     else if (status.phase === "recording") stop.current?.focus();
     else if (status.phase === "ready" || status.phase === "playing") play.current?.focus();
   }, [open, status?.phase]);
@@ -116,15 +145,23 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
   async function start() {
     if (busy || !available) return;
     const current = ++requestVersion.current;
-    setBusy(true); setOpen(true); setStatus(null);
+    const isolationForCapture = targetSpeakerIsolation;
+    setBusy(true); setOpen(true); setStatus(null); setCapturedIsolation(isolationForCapture);
     try {
-      const next = await api.startMicTest({ inputId, outputId, denoise: { ...denoise, enabled: true } });
+      const pendingDiscard = discardInFlight.current;
+      if (pendingDiscard) await pendingDiscard;
+      if (!mounted.current || current !== requestVersion.current) return;
+      const request = { inputId, outputId, denoise: { ...denoise, enabled: true },
+        ...(isolationForCapture ? { targetSpeakerIsolation: true } : {}) };
+      const next = await api.startMicTest(request);
       if (mounted.current && current === requestVersion.current) {
-        setStatus(next.phase === "idle" ? { ...next, phase: "error", error: t("microphone.testFailed") } : next);
+        if (isolationForCapture && next.targetSpeakerIsolation !== true) failIsolation(current);
+        else setStatus(next.phase === "idle" ? { ...next, phase: "error", error: localizedError(next, t("microphone.testFailed")) } : { ...next, error: localizedError(next, t("microphone.testFailed")) });
       }
     } catch (error) {
       if (mounted.current && current === requestVersion.current) {
-        setStatus({ phase: "error", version: "cleaned", positionMs: 0, durationMs: 0, error: errorMessage(error, t("microphone.testFailed")) });
+        setStatus({ phase: "error", version: "cleaned", positionMs: 0, durationMs: 0,
+          error: isolationForCapture ? t("microphone.testIsolationFailed") : errorMessage(error, t("microphone.testFailed")) });
       }
     } finally {
       if (mounted.current && current === requestVersion.current) setBusy(false);
@@ -137,11 +174,14 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
     setBusy(true);
     try {
       const next = await api.controlMicTest(action);
-      if (mounted.current && current === requestVersion.current) setStatus(next);
+      if (mounted.current && current === requestVersion.current) {
+        if (capturedIsolation === true && next.targetSpeakerIsolation !== true) failIsolation(current);
+        else setStatus({ ...next, error: localizedError(next, t("microphone.testFailed")) });
+      }
     } catch (error) {
       if (mounted.current && current === requestVersion.current) {
         setStatus((last) => ({ phase: "error", version: last?.version ?? "cleaned", positionMs: last?.positionMs ?? 0,
-          durationMs: last?.durationMs ?? 0, error: errorMessage(error, t("microphone.testFailed")) }));
+          durationMs: last?.durationMs ?? 0, error: capturedIsolation ? t("microphone.testIsolationFailed") : errorMessage(error, t("microphone.testFailed")) }));
       }
     } finally {
       if (mounted.current && current === requestVersion.current) setBusy(false);
@@ -155,19 +195,29 @@ export function MicrophoneTest({ inputId, outputId, denoise, available, visible 
   const preparing = status?.phase === "preparing";
   const ready = status?.phase === "ready" || status?.phase === "playing";
   const playing = status?.phase === "playing";
+  const capturedMode = capturedIsolation === true ? t("microphone.testVoiceIsolated") : t("microphone.testCleaned");
   const remaining = Math.max(0, 8_000 - (status?.durationMs ?? status?.positionMs ?? 0));
   return <section className="microphone-test" aria-labelledby="microphone-test-title">
     <div className="microphone-test-heading"><h3 id="microphone-test-title">{t("microphone.testTitle")}</h3>
       <button className="quiet-button microphone-test-close" onClick={() => reset(true, true)} aria-label={t("microphone.testClose")}>{t("microphone.testClose")}</button></div>
     <p>{recording ? t("microphone.testRecording", { time: formatDuration(remaining) }) : preparing ? t("microphone.testPreparing") : status?.phase === "processing" ? t("microphone.testProcessing")
       : ready ? t("microphone.testPlayback", { position: formatDuration(status?.positionMs ?? 0), duration: formatDuration(status?.durationMs ?? 0) }) : t("microphone.testDescription")}</p>
-    {status?.phase === "error" ? <div className="notice error" role="alert"><p>{status.error || t("microphone.testFailed")}</p><button className="text-button" disabled={busy} onClick={() => void start()}>{t("microphone.testRetry")}</button></div> : null}
+    <div className="microphone-test-mode">
+      <label htmlFor="microphone-test-preview-mode">{t("microphone.testPreviewMode")}</label>
+      <select ref={previewMode} id="microphone-test-preview-mode" value={targetSpeakerIsolation ? "isolate" : "denoise"} disabled={busy || recording || preparing || status?.phase === "processing"}
+        onChange={(event) => setTargetSpeakerIsolation(event.target.value === "isolate")}>
+        <option value="denoise">{t("microphone.testNoiseReduction")}</option>
+        <option value="isolate">{t("microphone.voiceIsolation")}</option>
+      </select>
+      {targetSpeakerIsolation && !ready ? <p className="hint">{t("microphone.testIsolationHint")}</p> : null}
+    </div>
+    {status?.phase === "error" ? <div className="notice error" role="alert"><p>{status.error || t("microphone.testFailed")}</p><button className="text-button" disabled={busy} onClick={() => void start()}>{status.errorCode === "insufficientVoiceAudio" ? t("microphone.testRecordAgain") : t("microphone.testRetry")}</button></div> : null}
     {!status ? <button ref={record} className="secondary microphone-test-action" disabled={busy || !available} onClick={() => void start()}>{t("microphone.testRecord")}</button> : null}
     {recording ? <button ref={stop} className="secondary microphone-test-action" disabled={busy} onClick={() => void control("finish")}>{t("microphone.testStop")}</button> : null}
     {ready ? <div className="microphone-test-review">
       <div className="microphone-test-versions" role="group" aria-label={t("microphone.testVersion")}>
         <button className={status?.version === "original" ? "is-selected" : ""} aria-pressed={status?.version === "original"} disabled={busy} onClick={() => void control("original")}>{t("microphone.testOriginal")}</button>
-        <button className={status?.version === "cleaned" ? "is-selected" : ""} aria-pressed={status?.version === "cleaned"} disabled={busy} onClick={() => void control("cleaned")}>{t("microphone.testCleaned")}</button>
+        <button className={status?.version === "cleaned" ? "is-selected" : ""} aria-pressed={status?.version === "cleaned"} disabled={busy} onClick={() => void control("cleaned")}>{capturedMode}</button>
       </div>
       <button ref={play} className="secondary microphone-test-action" disabled={busy} onClick={() => void control(playing ? "pause" : "play")}>{playing ? t("microphone.testPause") : t("microphone.testPlay")}</button>
       <button className="text-button" disabled={busy} onClick={() => void start()}>{t("microphone.testAgain")}</button>

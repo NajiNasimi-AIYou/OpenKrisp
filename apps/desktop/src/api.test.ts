@@ -76,6 +76,13 @@ describe("desktop IPC client", () => {
     ]);
   });
 
+  it("only includes voice isolation for an explicit microphone-test opt-in", async () => {
+    await api.startMicTest({ inputId: "fake:input", outputId: "fake:output", denoise, targetSpeakerIsolation: true });
+    expect(tauriMocks.invoke).toHaveBeenCalledWith("start_mic_test", {
+      inputId: "fake:input", outputId: "fake:output", denoise, targetSpeakerIsolation: true,
+    });
+  });
+
   it("subscribes to every low-rate topic and releases every listener", async () => {
     type EventCallback = (event: { payload: EngineEvent }) => void;
     const callbacks = new Map<string, EventCallback>();

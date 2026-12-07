@@ -240,9 +240,15 @@ pub fn start_mic_test(
     input_id: String,
     output_id: String,
     denoise: DenoiseSettings,
+    target_speaker_isolation: Option<bool>,
     state: State<'_, AppState>,
 ) -> MicTestStatus {
-    state.mic_test.start(input_id, output_id, denoise)
+    state.mic_test.start_with_target_speaker_isolation(
+        input_id,
+        output_id,
+        denoise,
+        target_speaker_isolation.unwrap_or(false),
+    )
 }
 
 #[tauri::command]

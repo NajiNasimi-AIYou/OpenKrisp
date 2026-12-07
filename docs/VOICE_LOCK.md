@@ -88,6 +88,23 @@ unlinks it as soon as helper enrollment is ready, before live microphone PCM is
 sent. Normal startup failures also clean it up; a forced process termination
 during enrollment can leave the owner-only temporary file behind.
 
+## Preview voice isolation
+
+After completing the local setup above, select your input under **Your microphone**
+and open **Test microphone**. **Noise reduction** is the default preview mode.
+Changing **Preview mode** applies only to the test clip.
+
+1. Set **Preview mode** to **Keep my voice**.
+2. Select **Record 8-second sample** and speak while someone else talks nearby.
+3. When the comparison is ready, play **Original** and **Voice isolated** to
+   hear both versions of the same clip. Preparing **Voice isolated** can take
+   about as long as the sample.
+
+OpenKrisp processes the sample on your device and discards it when you close the
+test. **Voice isolated** uses the live route’s speaker-isolation stage before
+applying the test’s noise reduction. Live calls can also use acoustic echo
+cancellation.
+
 ## Reproducible benchmark
 
 The benchmark is developer evidence, not an end-user quality promise. It uses
