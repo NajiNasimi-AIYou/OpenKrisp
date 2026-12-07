@@ -137,6 +137,17 @@ Questions and answers are not saved to the recording.
 This uses the same local Ollama setup as meeting notes; see
 [local meeting-notes setup](docs/INSTALLATION.md#local-meeting-notes).
 
+## Meeting Insights
+
+After a saved recording has a ready transcript, select **Insights** in its row.
+OpenKrisp estimates talk time and share of transcribed talk time for **You** and
+the combined **Remote** track. It counts overlapping passages on the same track
+once, counts simultaneous speech toward both tracks, and excludes silence. A
+missing track is shown as unavailable. Select a timestamp to play its passage.
+
+Insights are calculated locally from the saved transcript and require no online
+service or additional model.
+
 ## Need help?
 
 Open **Help** in OpenKrisp for connection instructions and **Refresh devices**.

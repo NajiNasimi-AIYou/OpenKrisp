@@ -2,6 +2,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type MeetingAskError, type MeetingAskResult, type MeetingNotes, type MeetingRecordingStatus, type MeetingRecordingSummary, type MeetingTranscript } from "./api";
 import { useI18n } from "./i18n";
+import { deriveMeetingInsights } from "./meetingInsights";
 
 const idleStatus: MeetingRecordingStatus = {
   phase: "idle", youAvailable: false, remoteAvailable: false, you: false, remote: false,
@@ -72,6 +73,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   const [expandedNotes, setExpandedNotes] = useState<string | null>(null);
   const [notes, setNotes] = useState<Record<string, MeetingNotes>>({});
   const [expandedAsk, setExpandedAsk] = useState<string | null>(null);
+  const [expandedInsights, setExpandedInsights] = useState<string | null>(null);
   const [askQuestion, setAskQuestion] = useState("");
   const [askResult, setAskResult] = useState<MeetingAskResult | null>(null);
   const [askError, setAskError] = useState<MeetingAskError | null>(null);
@@ -81,9 +83,13 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   const sequence = useRef(0);
   const refreshing = useRef(false);
   const mounted = useRef(true);
+  const existingRecordingIds = useRef(new Set<string>());
+  const deletingRecording = useRef<string | null>(null);
   const initializedSources = useRef(false);
   const statusError = useRef(false);
   const playbackRequest = useRef(0);
+  const transcriptRequest = useRef<Record<string, number>>({});
+  const transcriptLoads = useRef<Record<string, Promise<void> | undefined>>({});
   const notesRequest = useRef<Record<string, number>>({});
   const askRequest = useRef(0);
   const playbackSession = useRef<{ request: number; id: string; startMs: number; endMs: number | null; key: string | null; awaitingSeek: boolean; seekReadyAt: number | null } | null>(null);
@@ -128,7 +134,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
       ]);
       if (!mounted.current || request !== sequence.current) return;
       setStatus(nextStatus);
-      if (nextItems) setItems(nextItems);
+      if (nextItems) { existingRecordingIds.current = new Set(nextItems.map(({ id }) => id)); setItems(nextItems); }
       if (nextStatus.error) { statusError.current = true; setError(nextStatus.error); }
       else if (statusError.current) { statusError.current = false; setError(null); }
       if (nextStatus.phase === "recording" || nextStatus.phase === "finalizing") {
@@ -209,7 +215,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   }
 
   async function playPassage(item: MeetingRecordingSummary, startMs = 0, endMs: number | null = null, segmentKey: string | null = null) {
-    if (!items.some(({ id }) => id === item.id)) return;
+    if (!existingRecordingIds.current.has(item.id) || deletingRecording.current === item.id) return;
     const request = ++playbackRequest.current;
     clearPassage();
     playbackSession.current = null;
@@ -218,7 +224,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
     setError(null);
     try {
       const source = await api.meetingPlaybackSource(item.id);
-      if (!mounted.current || request !== playbackRequest.current || !items.some(({ id }) => id === item.id)) return;
+      if (!mounted.current || request !== playbackRequest.current || !existingRecordingIds.current.has(item.id) || deletingRecording.current === item.id) return;
       if (audio.current) {
         playbackSession.current = { request, id: item.id, startMs, endMs, key: segmentKey, awaitingSeek: true, seekReadyAt: null };
         audio.current.src = source.kind === "file" ? convertFileSrc(source.path) : source.url;
@@ -232,22 +238,35 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
 
   async function remove(item: MeetingRecordingSummary) {
     if (busy || !items.some(({ id }) => id === item.id)) return;
+    deletingRecording.current = item.id;
     setBusy(true); setError(null);
     try {
+      transcriptRequest.current[item.id] = (transcriptRequest.current[item.id] ?? 0) + 1;
+      delete transcriptLoads.current[item.id];
       notesRequest.current[item.id] = (notesRequest.current[item.id] ?? 0) + 1;
       if (expandedAsk === item.id) { ++askRequest.current; setExpandedAsk(null); setAskQuestion(""); setAskResult(null); setAskError(null); setAsking(false); }
       if (playerMeeting === item.id && audio.current) { ++playbackRequest.current; playbackSession.current = null; clearPassage(); audio.current.pause(); audio.current.removeAttribute("src"); audio.current.load(); setPlaying(null); setPlayerMeeting(null); }
       await api.deleteMeetingRecording(item.id);
-      if (mounted.current) { setItems((current) => current.filter(({ id }) => id !== item.id)); setTranscripts((current) => { const next = { ...current }; delete next[item.id]; return next; }); setNotes((current) => { const next = { ...current }; delete next[item.id]; return next; }); if (expandedNotes === item.id) setExpandedNotes(null); setConfirming(null); }
+      existingRecordingIds.current.delete(item.id);
+      if (mounted.current) { setItems((current) => current.filter(({ id }) => id !== item.id)); setTranscripts((current) => { const next = { ...current }; delete next[item.id]; return next; }); setNotes((current) => { const next = { ...current }; delete next[item.id]; return next; }); if (expandedNotes === item.id) setExpandedNotes(null); if (expandedInsights === item.id) setExpandedInsights(null); setConfirming(null); }
     } catch { if (mounted.current) setError(t("meeting.deleteFailed")); }
-    finally { if (mounted.current) setBusy(false); }
+    finally { if (deletingRecording.current === item.id) deletingRecording.current = null; if (mounted.current) setBusy(false); }
   }
 
   async function loadTranscript(item: MeetingRecordingSummary) {
-    try {
-      const transcript = await api.getMeetingTranscript(item.id);
-      if (mounted.current && items.some(({ id }) => id === item.id)) setTranscripts((current) => ({ ...current, [item.id]: transcript }));
-    } catch { if (mounted.current) setTranscripts((current) => ({ ...current, [item.id]: { state: "failed", segments: [], error: "processingFailed" } })); }
+    const pending = transcriptLoads.current[item.id];
+    if (pending) { await pending; return; }
+    const request = (transcriptRequest.current[item.id] ?? 0) + 1;
+    transcriptRequest.current[item.id] = request;
+    const task = (async () => {
+      try {
+        const transcript = await api.getMeetingTranscript(item.id);
+        if (mounted.current && transcriptRequest.current[item.id] === request && existingRecordingIds.current.has(item.id)) setTranscripts((current) => ({ ...current, [item.id]: transcript }));
+      } catch { if (mounted.current && transcriptRequest.current[item.id] === request && existingRecordingIds.current.has(item.id)) setTranscripts((current) => ({ ...current, [item.id]: { state: "failed", segments: [], error: "processingFailed" } })); }
+    })();
+    transcriptLoads.current[item.id] = task;
+    try { await task; }
+    finally { if (transcriptLoads.current[item.id] === task) delete transcriptLoads.current[item.id]; }
   }
 
   async function revealTranscript(item: MeetingRecordingSummary) {
@@ -263,12 +282,15 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   }
 
   async function createTranscript(item: MeetingRecordingSummary) {
-    if (busy) return;
+    if (busy || !existingRecordingIds.current.has(item.id)) return;
+    const request = (transcriptRequest.current[item.id] ?? 0) + 1;
+    transcriptRequest.current[item.id] = request;
+    delete transcriptLoads.current[item.id];
     setBusy(true); setError(null);
     try {
       const transcript = await api.startMeetingTranscription(item.id);
-      if (mounted.current) setTranscripts((current) => ({ ...current, [item.id]: transcript }));
-    } catch (reason) { if (mounted.current) {
+      if (mounted.current && transcriptRequest.current[item.id] === request && existingRecordingIds.current.has(item.id)) setTranscripts((current) => ({ ...current, [item.id]: transcript }));
+    } catch (reason) { if (mounted.current && transcriptRequest.current[item.id] === request && existingRecordingIds.current.has(item.id)) {
       const code = typeof reason === "object" && reason && "code" in reason ? (reason as { code?: string }).code : undefined;
       const transcript: MeetingTranscript = code === "transcriptionBusy"
         ? { state: "notStarted", segments: [], error: "transcriptionBusy" }
@@ -332,6 +354,12 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
     if (!transcripts[item.id]) await loadTranscript(item);
   }
 
+  async function revealInsights(item: MeetingRecordingSummary) {
+    if (expandedInsights === item.id) { setExpandedInsights(null); return; }
+    setExpandedInsights(item.id);
+    if (!transcripts[item.id]) await loadTranscript(item);
+  }
+
   async function ask(item: MeetingRecordingSummary) {
     const question = askQuestion.trim();
     if (asking || !question || Array.from(question).length > 2000) return;
@@ -361,11 +389,12 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
   }, [clearPassage, schedulePassageEnd, t]);
 
   useEffect(() => {
-    const item = expandedTranscript ? items.find(({ id }) => id === expandedTranscript) : undefined;
-    if (!item || transcriptFor(item).state !== "processing") return;
-    const timer = window.setInterval(() => void loadTranscript(item), 1_000);
+    const expanded = [...new Set([expandedTranscript, expandedInsights].filter((id): id is string => Boolean(id)))];
+    const processing = expanded.map((id) => items.find((item) => item.id === id)).filter((item): item is MeetingRecordingSummary => Boolean(item) && transcriptFor(item!).state === "processing");
+    if (processing.length === 0) return;
+    const timer = window.setInterval(() => processing.forEach((item) => void loadTranscript(item)), 1_000);
     return () => window.clearInterval(timer);
-  }, [expandedTranscript, items, transcripts]);
+  }, [expandedTranscript, expandedInsights, items, transcripts]);
 
   useEffect(() => {
     const item = expandedNotes ? items.find(({ id }) => id === expandedNotes) : undefined;
@@ -407,10 +436,12 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
           item={item}
           language={language}
           transcript={transcriptFor(item)}
+          insightsLoading={expandedInsights === item.id && !transcripts[item.id]}
           transcriptExpanded={expandedTranscript === item.id}
           notes={notes[item.id]}
           notesExpanded={expandedNotes === item.id}
           askExpanded={expandedAsk === item.id}
+          insightsExpanded={expandedInsights === item.id}
           askQuestion={expandedAsk === item.id ? askQuestion : ""}
           askResult={expandedAsk === item.id ? askResult : null}
           askError={expandedAsk === item.id ? askError : null}
@@ -430,6 +461,7 @@ export function MeetingRecording({ helpOpen }: { helpOpen: boolean }) {
           onCreateNotes={() => void createNotes(item)}
           onRefreshNotes={() => void loadNotes(item)}
           onAsk={() => void revealAsk(item)}
+          onInsights={() => void revealInsights(item)}
           onAskQuestionChange={(question) => { if (expandedAsk === item.id) { resetAsk(); setAskQuestion(question); } }}
           onSubmitAsk={() => void ask(item)}
           onConfirmDelete={() => setConfirming(item.id)}
@@ -478,15 +510,17 @@ type PlayPassage = (startMs: number, endMs: number, key: string) => void;
 
 interface MeetingHistoryItemProps {
   item: MeetingRecordingSummary; language: string; transcript: MeetingTranscript; transcriptExpanded: boolean;
+  insightsLoading: boolean;
   notes?: MeetingNotes; notesExpanded: boolean; confirming: boolean; playing: boolean; activeSegment: string | null;
   askExpanded: boolean; askQuestion: string; askResult: MeetingAskResult | null; askError: MeetingAskError | null; asking: boolean;
+  insightsExpanded: boolean;
   busy: boolean; t: Translate; onPlay: () => void; onTranscript: () => void; onCreateTranscript: () => void;
   onPlayPassage: PlayPassage; onRefreshTranscript: () => void; onOpenTranscript: () => void; onNotes: () => void; onCreateNotes: () => void;
   onRefreshNotes: () => void; onConfirmDelete: () => void; onCancelDelete: () => void; onDelete: () => void;
-  onAsk: () => void; onAskQuestionChange: (question: string) => void; onSubmitAsk: () => void;
+  onAsk: () => void; onInsights: () => void; onAskQuestionChange: (question: string) => void; onSubmitAsk: () => void;
 }
 
-function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, notes, notesExpanded, askExpanded, askQuestion, askResult, askError, asking, confirming, playing, activeSegment, busy, t, onPlay, onTranscript, onCreateTranscript, onPlayPassage, onRefreshTranscript, onOpenTranscript, onNotes, onCreateNotes, onRefreshNotes, onAsk, onAskQuestionChange, onSubmitAsk, onConfirmDelete, onCancelDelete, onDelete }: MeetingHistoryItemProps) {
+function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, insightsLoading, notes, notesExpanded, askExpanded, insightsExpanded, askQuestion, askResult, askError, asking, confirming, playing, activeSegment, busy, t, onPlay, onTranscript, onCreateTranscript, onPlayPassage, onRefreshTranscript, onOpenTranscript, onNotes, onCreateNotes, onRefreshNotes, onAsk, onInsights, onAskQuestionChange, onSubmitAsk, onConfirmDelete, onCancelDelete, onDelete }: MeetingHistoryItemProps) {
   return <li className="meeting-item">
     <div className="meeting-item-details">
       <strong>{new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" }).format(item.startedAtMs)}</strong>
@@ -501,11 +535,13 @@ function MeetingHistoryItem({ item, language, transcript, transcriptExpanded, no
       <button className="secondary" aria-expanded={transcriptExpanded} aria-controls={`transcript-${item.id}`} disabled={busy} onClick={onTranscript}>{t("meeting.transcript")}</button>
       <button className="secondary" aria-expanded={notesExpanded} aria-controls={`notes-${item.id}`} disabled={busy} onClick={onNotes}>{t("meeting.notes")}</button>
       <button className="secondary" aria-expanded={askExpanded} aria-controls={`ask-${item.id}`} disabled={busy} onClick={onAsk}>{t("meeting.ask")}</button>
+      <button className="secondary" aria-expanded={insightsExpanded} aria-controls={`insights-${item.id}`} disabled={busy} onClick={onInsights}>{t("meeting.insights")}</button>
       {confirming ? <><span className="meeting-confirm">{t("meeting.deleteConfirm")}</span><button className="secondary" disabled={busy} onClick={onDelete}>{t("meeting.delete")}</button><button className="text-button" onClick={onCancelDelete}>{t("meeting.cancel")}</button></> : <button className="text-button" disabled={busy} onClick={onConfirmDelete}>{t("meeting.delete")}</button>}
     </div>
     {transcriptExpanded ? <Transcript item={item} transcript={transcript} activeSegment={activeSegment} busy={busy} t={t} onCreate={onCreateTranscript} onPlay={onPlayPassage} onRefresh={onRefreshTranscript} /> : null}
     {notesExpanded ? <Notes item={item} notes={notes} activeSegment={activeSegment} busy={busy} t={t} onCreate={onCreateNotes} onPlay={onPlayPassage} onRefresh={onRefreshNotes} /> : null}
     {askExpanded ? <Ask item={item} question={askQuestion} result={askResult} error={askError} asking={asking} transcript={transcript} busy={busy} activeSegment={activeSegment} t={t} onQuestionChange={onAskQuestionChange} onSubmit={onSubmitAsk} onCreateTranscript={onCreateTranscript} onRefreshTranscript={onRefreshTranscript} onOpenTranscript={onOpenTranscript} onPlay={onPlayPassage} /> : null}
+    {insightsExpanded ? <Insights item={item} language={language} transcript={transcript} loading={insightsLoading} activeSegment={activeSegment} busy={busy} t={t} onCreateTranscript={onCreateTranscript} onRefreshTranscript={onRefreshTranscript} onPlay={onPlayPassage} /> : null}
   </li>;
 }
 
@@ -521,6 +557,64 @@ function Transcript({ item, transcript, activeSegment, busy, t, onCreate, onPlay
     {transcript.state === "ready" && transcript.segments.length === 0 ? <p>{t("meeting.transcriptEmpty")}</p> : null}
     {transcript.state === "ready" && transcript.segments.length > 0 ? <div className="meeting-transcript-segments">{transcript.segments.map((segment, index) => { const key = `${item.id}-${segment.startMs}-${index}`; return <button key={key} className={`meeting-transcript-segment ${activeSegment === key ? "is-active" : ""}`} aria-pressed={activeSegment === key} onClick={() => onPlay(segment.startMs, segment.endMs, key)}><span>{segment.source === "you" ? t("meeting.sourceYou") : t("meeting.sourceRemote")} · {duration(segment.startMs)}</span><span>{segment.text}</span></button>; })}</div> : null}
     {transcript.state === "processing" ? <button className="text-button meeting-transcript-refresh" onClick={onRefresh}>{t("meeting.refreshTranscript")}</button> : null}
+  </section>;
+}
+
+interface InsightsProps {
+  item: MeetingRecordingSummary; language: string; transcript: MeetingTranscript; loading: boolean; activeSegment: string | null; busy: boolean; t: Translate;
+  onCreateTranscript: () => void; onRefreshTranscript: () => void; onPlay: PlayPassage;
+}
+
+function insightPercent(share: number, language: string) {
+  return `${new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(share)}%`;
+}
+
+function insightDuration(ms: number, language: string) {
+  if (ms > 0 && ms < 1_000) return `${new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(ms / 1_000)} s`;
+  return duration(ms);
+}
+
+function insightTimestamp(ms: number, language: string) {
+  if (ms > 0 && ms % 1_000 !== 0) return `${Math.floor(ms / 60_000)}:${new Intl.NumberFormat(language, { minimumIntegerDigits: 2, maximumFractionDigits: 3, useGrouping: false }).format((ms % 60_000) / 1_000)}`;
+  return duration(ms);
+}
+
+function Insights({ item, language, transcript, loading, activeSegment, busy, t, onCreateTranscript, onRefreshTranscript, onPlay }: InsightsProps) {
+  const error = transcript.error ? t(transcriptErrorKey[transcript.error]) : null;
+  const failed = transcript.state === "failed" || transcript.error === "transcriptionBusy";
+  if (loading) return <section className="meeting-insights" id={`insights-${item.id}`} aria-label={t("meeting.insights")}><p role="status">{t("meeting.insightsLoading")}</p></section>;
+  if (transcript.state === "notStarted" && !failed) return <section className="meeting-insights" id={`insights-${item.id}`} aria-label={t("meeting.insights")}><p>{t("meeting.insightsNeedsTranscript")}</p><button className="secondary" disabled={busy} onClick={onCreateTranscript}>{t("meeting.createTranscript")}</button></section>;
+  if (transcript.state === "processing") return <section className="meeting-insights" id={`insights-${item.id}`} aria-label={t("meeting.insights")}><p role="status">{t("meeting.insightsWorking")}</p><button className="text-button meeting-insights-refresh" onClick={onRefreshTranscript}>{t("meeting.refreshTranscript")}</button></section>;
+  if (failed) return <section className="meeting-insights" id={`insights-${item.id}`} aria-label={t("meeting.insights")}><p className="meeting-error" role="alert">{error} <button className="text-button" disabled={busy} onClick={onCreateTranscript}>{t("meeting.retry")}</button></p></section>;
+
+  const insights = deriveMeetingInsights(item, transcript.segments);
+  const bothEmpty = insights.tracks.every(({ talkMs }) => talkMs === 0);
+  const shareTracks = insights.tracks.filter((track) => track.share !== null);
+  const displayedShares = new Map<"you" | "remote", number>();
+  if (shareTracks.length === 2) {
+    const first = Math.round(shareTracks[0]!.share! * 1_000) / 10;
+    displayedShares.set(shareTracks[0]!.source, first);
+    displayedShares.set(shareTracks[1]!.source, 100 - first);
+  } else if (shareTracks.length === 1) displayedShares.set(shareTracks[0]!.source, 100);
+  return <section className="meeting-insights" id={`insights-${item.id}`} aria-label={t("meeting.insights")}>
+    {bothEmpty ? <p>{t("meeting.insightsNoSpeech")}</p> : <>
+      <p className="meeting-insights-help">{t("meeting.insightsShareHelp")}</p>
+      <section className="meeting-insight-summary" aria-label={t("meeting.insightsTalkTime")}><h4>{t("meeting.insightsTalkTime")}</h4><div className="meeting-insight-rows" role="list">
+        {insights.tracks.map((track) => {
+          const label = track.source === "you" ? t("meeting.sourceYou") : t("meeting.sourceRemote");
+          const displayedShare = displayedShares.get(track.source);
+          const detail = !track.captured ? t("meeting.insightsNotCaptured") : `${insightDuration(track.talkMs, language)} · ${displayedShare === undefined ? "" : insightPercent(displayedShare, language)}`;
+          return <div className="meeting-insight-row" role="listitem" key={track.source}><span>{label}</span><span>{detail}</span></div>;
+        })}
+      </div></section>
+      {insights.passages.length > 0 ? <section className="meeting-insight-passages" aria-label={t("meeting.insightsPassages")}><h4>{t("meeting.insightsPassages")}</h4><div>{insights.passages.map((segment, index) => {
+        const source = segment.source === "you" ? t("meeting.sourceYou") : t("meeting.sourceRemote");
+        const key = `${item.id}-insight-${segment.source}-${segment.startMs}-${segment.endMs}-${index}`;
+        const range = `${insightTimestamp(segment.startMs, language)}–${insightTimestamp(segment.endMs, language)}`;
+        const label = `${t("meeting.playPassage", { source, time: range })}`;
+        return <button key={key} className={`meeting-insight-passage ${activeSegment === key ? "is-active" : ""}`} aria-label={label} aria-pressed={activeSegment === key} onClick={() => onPlay(segment.startMs, segment.endMs, key)}><span>{source} · {range}</span></button>;
+      })}</div></section> : null}
+    </>}
   </section>;
 }
 
